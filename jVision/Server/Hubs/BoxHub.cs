@@ -18,6 +18,8 @@ namespace jVision.Server.Hubs
         Task BoxUpdated(BoxDTO b);
 
         Task BoxUpgraded(List<BoxDTO> b);
+        Task BoxDeleted(int boxId);
+        Task BoxesCleared();
         Task CredAdded(Cred c);
         Task CredUpdated(Cred c);
         Task CredDeleted(int c);

@@ -101,9 +101,6 @@ else
                 <button class="btn btn-success" @onclick="ResetFilters">Reset Filters</button>
             </div>
             <div class="p-1">
-                <button class="btn btn-success" @onclick="OpenCreateDialog">+ Create Box</button>
-            </div>
-            <div class="p-1">
                 <a href="download/diagram" class="btn btn-info" role="button" target="_top">Download Diagram</a>
             </div>
             <div class="p-1">
@@ -137,6 +134,14 @@ else
             </div>
             <div class="p-1">
                 <CopyToClipboard Text=@string.Join("\n", filteredBoxes.Select(i=>i.Ip)) Title="Copy Host List" />
+            </div>
+            <div class="p-1 ml-auto">
+                <button class="btn btn-danger"
+                        title="Nukes every host from the database. Use this if host discovery produced garbage."
+                        @onclick="DeleteAllBoxes">
+                    <span class="oi oi-trash" aria-hidden="true"></span>
+                    Delete All Hosts
+                </button>
             </div>
         </div>
     </div>
@@ -349,7 +354,12 @@ else
                     <button @onclick:stopPropagation="true" @onclick:preventDefault="true" class="btn btn-success p-2 align-middle" @onclick="(() => OpenDialog(box, users))">Edit</button>
                 </div>
                 <div class="p-1">
-                    <button @onclick:stopPropagation="true" @onclick:preventDefault="true" class="btn btn-danger p-2 align-middle" @onclick="(() => DeleteBox(box))">Remove</button>
+                    <button @onclick:stopPropagation="true" @onclick:preventDefault="true"
+                            class="btn btn-danger p-2 align-middle"
+                            title="delete this host"
+                            @onclick="(() => DeleteBox(box))">
+                        <span class="oi oi-trash" aria-hidden="true"></span>
+                    </button>
                 </div>
                 @if (box.HasUploadedScans)
                 {
@@ -376,7 +386,12 @@ else
                     <button @onclick:stopPropagation="true" @onclick:preventDefault="true" class="btn btn-success p-2 align-middle" @onclick="(() => OpenDialog(box, users))">Edit</button>
                 </div>
                 <div class="p-1">
-                    <button @onclick:stopPropagation="true" @onclick:preventDefault="true" class="btn btn-danger p-2 align-middle" @onclick="(() => DeleteBox(box))">Remove</button>
+                    <button @onclick:stopPropagation="true" @onclick:preventDefault="true"
+                            class="btn btn-danger p-2 align-middle"
+                            title="delete this host"
+                            @onclick="(() => DeleteBox(box))">
+                        <span class="oi oi-trash" aria-hidden="true"></span>
+                    </button>
                 </div>
                 @if (box.HasUploadedScans)
                 {
@@ -629,6 +644,19 @@ else
             }
             Search();
         });
+        hubConnection.On<int>("BoxDeleted", boxId =>
+        {
+            // Drop locally so every open client reflects the delete without
+            // waiting for a re-fetch. Search() re-applies the current filters.
+            var gone = boxes.FirstOrDefault(x => x.BoxId == boxId);
+            if (gone != null) boxes.Remove(gone);
+            Search();
+        });
+        hubConnection.On("BoxesCleared", () =>
+        {
+            boxes.Clear();
+            Search();
+        });
     }
 
 
@@ -652,37 +680,60 @@ else
 
     private async Task OpenDialog(BoxDTO b, List<string> u)
     {
-        _modalTitle = "Edit Box";
         await _dialog.Open(b, u);
     }
 
-    private async Task OpenCreateDialog()
-    {
-        _modalTitle = "Create Box";
-        var fresh = new BoxDTO
-        {
-            BoxId = 0,
-            Ip = "",
-            Hostname = "",
-            Subnet = "",
-            Os = "",
-            UserName = "",
-            Standing = "",
-            Comments = "",
-            Services = new List<ServiceDTO>()
-        };
-        await _dialog.Open(fresh, users);
-    }
-
+    // Per-host delete. Confirm against the browser so a mis-click can't wipe a
+    // host silently -- the hub broadcast then removes the row for every client.
     private async Task DeleteBox(BoxDTO b)
     {
-        var confirmed = await _JSRuntime.InvokeAsync<bool>("confirm", $"Remove box {b.Ip} ({b.Hostname})?");
-        if (!confirmed) return;
-        var resp = await Http.DeleteAsync($"{requestUri}/{b.BoxId}");
-        if (resp.IsSuccessStatusCode)
+        if (b == null) return;
+        var label = string.IsNullOrEmpty(b.Hostname) ? b.Ip : $"{b.Hostname} ({b.Ip})";
+        var ok = await _JSRuntime.InvokeAsync<bool>("confirm", $"Delete host {label}? This cannot be undone.");
+        if (!ok) return;
+        try
         {
-            boxes = boxes.Where(x => x.BoxId != b.BoxId).ToList();
+            var resp = await Http.DeleteAsync($"Box/{b.BoxId}");
+            if (!resp.IsSuccessStatusCode)
+            {
+                await _JSRuntime.InvokeVoidAsync("alert", $"Delete failed: {(int)resp.StatusCode} {resp.ReasonPhrase}");
+                return;
+            }
+            // Optimistic local removal in case the SignalR broadcast is slow;
+            // the BoxDeleted handler is idempotent on an already-removed row.
+            var gone = boxes.FirstOrDefault(x => x.BoxId == b.BoxId);
+            if (gone != null) boxes.Remove(gone);
             Search();
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine(e);
+            await _JSRuntime.InvokeVoidAsync("alert", "Delete failed: " + e.Message);
+        }
+    }
+
+    // Nuke-every-host. Two-step confirm so this stays hard to trigger by accident.
+    private async Task DeleteAllBoxes()
+    {
+        var count = boxes?.Count ?? 0;
+        var ok = await _JSRuntime.InvokeAsync<bool>(
+            "confirm", $"Delete ALL {count} hosts? This cannot be undone.");
+        if (!ok) return;
+        try
+        {
+            var resp = await Http.DeleteAsync("Box/all");
+            if (!resp.IsSuccessStatusCode)
+            {
+                await _JSRuntime.InvokeVoidAsync("alert", $"Delete-all failed: {(int)resp.StatusCode} {resp.ReasonPhrase}");
+                return;
+            }
+            boxes.Clear();
+            Search();
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine(e);
+            await _JSRuntime.InvokeVoidAsync("alert", "Delete-all failed: " + e.Message);
         }
     }
 
@@ -726,14 +777,7 @@ else
 
     private async Task HVS(BoxDTO bb)
     {
-        if (bb.BoxId == 0)
-        {
-            await Http.PostAsJsonAsync(requestUri, new List<BoxDTO> { bb });
-        }
-        else
-        {
-            await Http.PutAsJsonAsync(requestUri, bb);
-        }
+        var response = await Http.PutAsJsonAsync(requestUri, bb);
         await _dialog.Close();
     }
 

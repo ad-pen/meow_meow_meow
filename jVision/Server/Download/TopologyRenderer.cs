@@ -60,13 +60,21 @@ namespace jVision.Server.Download
         private const int SubBoxHeaderH = 32;
         private const int SubBoxPadX = 22, SubBoxPadY = 16;
 
-        // Device cell (icon + IP label + optional domain chip)
+        // Device cell (icon + IP label + optional domain chip). CellH has
+        // enough room for the bumped-up IP/domain labels (bigger fonts keep
+        // things readable when the diagram is zoomed out in the final PDF).
         private const int IconW = 52, IconH = 45;
-        private const int CellW = 180, CellH = 112;
+        private const int CellW = 180, CellH = 128;
         private const int DevPerRow = 3;
 
         private const int SubGapX = 30, SubGapY = 24;
         private const int SubCols = 2;                     // 2 category columns (matches reference)
+
+        // Inner subnet container (shown only when a category holds 2+ distinct
+        // Box.Subnet values so each network segment reads as its own group).
+        private const int InnerSubHeaderH = 26;
+        private const int InnerSubPadX = 10, InnerSubPadY = 10;
+        private const int InnerSubGapY = 14;
 
         // Vertical spacing between pivot-arrow lanes in the channel below the
         // subnet row. Must clear the pill-label height (~24px) with headroom.
@@ -178,13 +186,50 @@ namespace jVision.Server.Download
         private static bool IsMobile(Box b) =>
             string.Equals(NormalizeCategoryKey(b.Category), "Mobile", StringComparison.OrdinalIgnoreCase);
 
+        // Natural subnet sort: pull the first integer out of the string so
+        // "10.0.1.0/24" sorts before "10.0.2.0/24" and "VLAN 100" after
+        // "VLAN 20". Blank subnet sorts last (treated as "unassigned").
+        private static (long Num, string Raw) SubnetSortKey(string s)
+        {
+            var t = (s ?? "").Trim();
+            if (t.Length == 0) return (long.MaxValue, "");
+            int i = 0;
+            while (i < t.Length && !char.IsDigit(t[i])) i++;
+            int j = i;
+            while (j < t.Length && char.IsDigit(t[j])) j++;
+            long num = long.MaxValue - 1;
+            if (j > i && long.TryParse(t.Substring(i, j - i), out var parsed)) num = parsed;
+            return (num, t);
+        }
+
+        private static List<(string Subnet, List<Box> Hosts)> GroupBySubnet(List<Box> hosts)
+        {
+            return hosts
+                .GroupBy(b => (b.Subnet ?? "").Trim())
+                .OrderBy(g => SubnetSortKey(g.Key))
+                .Select(g => (g.Key, g.OrderBy(b => TryParseIp(b.Ip)).ToList()))
+                .ToList();
+        }
+
         // ==================== layout math ====================
 
         private static int RowsInSub(int hostCount) =>
             Math.Max(1, (hostCount + DevPerRow - 1) / DevPerRow);
 
-        private static int SubBoxH(int hostCount) =>
-            SubBoxHeaderH + SubBoxPadY + RowsInSub(hostCount) * CellH + 10;
+        private static int InnerSubH(int hostCount) =>
+            InnerSubHeaderH + InnerSubPadY + RowsInSub(hostCount) * CellH + 10;
+
+        private static int SubBoxH(List<Box> hosts)
+        {
+            var groups = GroupBySubnet(hosts);
+            if (groups.Count < 2)
+                return SubBoxHeaderH + SubBoxPadY + RowsInSub(hosts.Count) * CellH + 10;
+
+            int total = SubBoxHeaderH + SubBoxPadY;
+            foreach (var g in groups) total += InnerSubH(g.Hosts.Count);
+            total += (groups.Count - 1) * InnerSubGapY + 10;
+            return total;
+        }
 
         private class Layout
         {
@@ -219,30 +264,45 @@ namespace jVision.Server.Download
             l.AttackerX = (l.CanvasW - AttackerW) / 2;
             l.RouterX   = (l.CanvasW - RouterW) / 2;
 
-            // Grid-place the sub-boxes inside the outer frame. Each row is
-            // centered independently so a trailing partial row still sits
-            // under the router.
+            // Masonry packing with Longest-Processing-Time ordering: place
+            // the TALLEST category first so a run of short boxes later can
+            // fill the shorter column, instead of category-ordinal ordering
+            // which stacked tall boxes in whichever column they landed in
+            // and left a big empty tail at the bottom of the other.
             int contentY = l.OuterFrameY + OuterFramePad;
-            int yCursor = contentY;
+            int gridStartX = l.OuterFrameX + OuterFramePad;
+            var colY = new int[effectiveCols];
+            for (int c = 0; c < effectiveCols; c++) colY[c] = contentY;
 
-            for (int rowStart = 0; rowStart < grouped.Count; rowStart += SubCols)
+            // Pre-size SubBoxes so we can write placements out of order while
+            // keeping SubBoxes[i] aligned with grouped[i] for downstream code.
+            var placeholder = (0, 0, 0, 0);
+            for (int i = 0; i < grouped.Count; i++) l.SubBoxes.Add(placeholder);
+
+            var heights = new int[grouped.Count];
+            for (int i = 0; i < grouped.Count; i++) heights[i] = SubBoxH(grouped[i].Hosts);
+            var placementOrder = Enumerable.Range(0, grouped.Count)
+                .OrderByDescending(i => heights[i])
+                .ThenBy(i => i)
+                .ToList();
+
+            foreach (int i in placementOrder)
             {
-                int rowCount = Math.Min(SubCols, grouped.Count - rowStart);
-                int rowW = subBoxW * rowCount + SubGapX * (rowCount - 1);
-                int rowStartX = (l.CanvasW - rowW) / 2;
-                int rowH = 0;
-                for (int c = 0; c < rowCount; c++)
-                {
-                    int idx = rowStart + c;
-                    int h = SubBoxH(grouped[idx].Hosts.Count);
-                    int x = rowStartX + c * (subBoxW + SubGapX);
-                    l.SubBoxes.Add((x, yCursor, subBoxW, h));
-                    rowH = Math.Max(rowH, h);
-                }
-                yCursor += rowH + SubGapY;
+                // Shortest column wins; ties go to the leftmost so reading
+                // order stays left-to-right, top-to-bottom.
+                int col = 0;
+                for (int c = 1; c < effectiveCols; c++)
+                    if (colY[c] < colY[col]) col = c;
+                int x = gridStartX + col * (subBoxW + SubGapX);
+                int y = colY[col];
+                l.SubBoxes[i] = (x, y, subBoxW, heights[i]);
+                colY[col] = y + heights[i] + SubGapY;
             }
-            if (grouped.Count > 0) yCursor -= SubGapY;
-            int totalContentH = Math.Max(0, yCursor - contentY);
+            int yMax = contentY;
+            for (int c = 0; c < effectiveCols; c++) if (colY[c] > yMax) yMax = colY[c];
+            // colY carries a trailing SubGapY from the last placement in each
+            // column; back it out so we don't pad below the last box.
+            int totalContentH = Math.Max(0, yMax - contentY - SubGapY);
 
             l.OuterFrameH = Math.Max(200, totalContentH + 2 * OuterFramePad);
             l.CanvasH = l.OuterFrameY + l.OuterFrameH + 20;
@@ -366,7 +426,7 @@ namespace jVision.Server.Download
             var sb = new StringBuilder();
             sb.Append($"<g>");
             sb.Append($"<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" fill=\"none\" stroke=\"#333\" stroke-width=\"1.4\" stroke-dasharray=\"4,3\"/>");
-            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + 22}\" text-anchor=\"middle\" font-size=\"16\" font-weight=\"700\" fill=\"#111\">Middleast-2</text>");
+            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + 22}\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"700\" fill=\"#111\">Finals-2</text>");
 
             // Hooded-figure monitor icon centered horizontally, near top of the box.
             int ix = x + (w - 100) / 2;
@@ -387,8 +447,8 @@ namespace jVision.Server.Download
             sb.Append("</g>");
 
             // Sub-label
-            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + h - 26}\" text-anchor=\"middle\" font-size=\"13\" fill=\"#111\">VDI</text>");
-            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + h - 10}\" text-anchor=\"middle\" font-size=\"13\" fill=\"#111\">Infrastructure</text>");
+            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + h - 26}\" text-anchor=\"middle\" font-size=\"15\" fill=\"#111\">VDI</text>");
+            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + h - 10}\" text-anchor=\"middle\" font-size=\"15\" fill=\"#111\">Infrastructure</text>");
             sb.Append($"</g>\n");
             return sb.ToString();
         }
@@ -405,7 +465,7 @@ namespace jVision.Server.Download
             // outline so the frame reads as a named container rather than an
             // anonymous box.
             const int chipPadX = 10, chipPadY = 5;
-            const int fs = 13;
+            const int fs = 16;
             int textW = (int)Math.Ceiling((label ?? "").Length * fs * 0.6);
             int chipW = textW + 2 * chipPadX;
             int chipH = fs + 2 * chipPadY;
@@ -433,6 +493,11 @@ namespace jVision.Server.Download
         // One dashed sub-environment box with a header bar and a grid of devices.
         // hostCentres accumulates per-IP (cx, cy) coordinates so callers can
         // draw overlay arrows (e.g. pivot edges) between hosts across subnets.
+        //
+        // When the category holds 2+ distinct Box.Subnet values, each subnet
+        // renders as its own labelled inner container ("Subnet 1 — 10.0.1.0/24",
+        // "Subnet 2 — …"), ordered by the first numeric chunk in the subnet
+        // string. Single-subnet categories keep the original flat grid.
         private static string SubEnvBox(int x, int y, int w, int h, string label, List<Box> hosts,
                                         Dictionary<string, (int Cx, int Cy)> hostCentres = null)
         {
@@ -442,15 +507,47 @@ namespace jVision.Server.Download
             sb.Append($"<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" fill=\"none\" stroke=\"#333\" stroke-width=\"1.2\" stroke-dasharray=\"4,3\"/>");
             // Header bar (solid rectangle around the title, no fill)
             sb.Append($"<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{SubBoxHeaderH}\" fill=\"none\" stroke=\"#333\" stroke-width=\"1\"/>");
-            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + 22}\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"#111\">{XmlEscape(label)}</text>");
+            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + 22}\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"700\" fill=\"#111\">{XmlEscape(label)}</text>");
             sb.Append($"</g>\n");
 
-            // Device grid inside sub-box
-            int gridX = x + SubBoxPadX;
-            int gridY = y + SubBoxHeaderH + SubBoxPadY;
-            int gridInnerW = w - 2 * SubBoxPadX;
-            int cellSpanW = gridInnerW / DevPerRow;         // cell horizontal slot (label may span slightly)
+            var subnetGroups = GroupBySubnet(hosts);
+            if (subnetGroups.Count < 2)
+            {
+                sb.Append(RenderHostGrid(x + SubBoxPadX, y + SubBoxHeaderH + SubBoxPadY,
+                                         w - 2 * SubBoxPadX, hosts, hostCentres));
+                return sb.ToString();
+            }
 
+            int innerX = x + SubBoxPadX;
+            int innerW = w - 2 * SubBoxPadX;
+            int cursorY = y + SubBoxHeaderH + SubBoxPadY;
+            for (int gi = 0; gi < subnetGroups.Count; gi++)
+            {
+                var (subnet, subHosts) = subnetGroups[gi];
+                int innerH = InnerSubH(subHosts.Count);
+                string subnetLabel = $"{gi + 1}" +
+                                     (string.IsNullOrWhiteSpace(subnet) ? " - Unassigned" : $" - {subnet}");
+                sb.Append($"<g>");
+                sb.Append($"<rect x=\"{innerX}\" y=\"{cursorY}\" width=\"{innerW}\" height=\"{innerH}\" fill=\"none\" stroke=\"#64748b\" stroke-width=\"1\"/>");
+                sb.Append($"<rect x=\"{innerX}\" y=\"{cursorY}\" width=\"{innerW}\" height=\"{InnerSubHeaderH}\" fill=\"none\" stroke=\"#64748b\" stroke-width=\"0.8\"/>");
+                sb.Append($"<text x=\"{innerX + 10}\" y=\"{cursorY + 18}\" text-anchor=\"start\" font-size=\"15\" font-weight=\"700\" fill=\"#111\">{XmlEscape(subnetLabel)}</text>");
+                sb.Append($"</g>\n");
+
+                sb.Append(RenderHostGrid(innerX + InnerSubPadX, cursorY + InnerSubHeaderH + InnerSubPadY,
+                                         innerW - 2 * InnerSubPadX, subHosts, hostCentres));
+                cursorY += innerH + InnerSubGapY;
+            }
+            return sb.ToString();
+        }
+
+        // Grid of host icons that fits inside the given rectangle. Shared by
+        // flat (single-subnet) and segmented (per-subnet) rendering so cell
+        // sizing stays consistent.
+        private static string RenderHostGrid(int gridX, int gridY, int gridInnerW, List<Box> hosts,
+                                             Dictionary<string, (int Cx, int Cy)> hostCentres)
+        {
+            var sb = new StringBuilder();
+            int cellSpanW = gridInnerW / DevPerRow;
             for (int i = 0; i < hosts.Count; i++)
             {
                 int row = i / DevPerRow;
@@ -460,7 +557,6 @@ namespace jVision.Server.Download
                 sb.Append(DeviceCell(cellCx, cellTopY, hosts[i]));
                 if (hostCentres != null && !string.IsNullOrEmpty(hosts[i].Ip))
                 {
-                    // Centre of the icon (icon top = cellTopY, height = IconH).
                     hostCentres[hosts[i].Ip] = (cellCx, cellTopY + IconH / 2);
                 }
             }
@@ -678,8 +774,8 @@ namespace jVision.Server.Download
                 sb.Append(WinTileMonitor(ix, top));
             else
                 sb.Append(LinuxMonitor(ix, top));
-            int labelY = top + IconH + 20;
-            sb.Append($"<text x=\"{cx}\" y=\"{labelY}\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"700\" fill=\"#111\">{XmlEscape(b.Ip ?? "")}</text>");
+            int labelY = top + IconH + 22;
+            sb.Append($"<text x=\"{cx}\" y=\"{labelY}\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"700\" fill=\"#111\">{XmlEscape(b.Ip ?? "")}</text>");
 
             // Full FQDN directly under the IP — plain black text, no
             // outline. Cell width is sized so labels like
@@ -689,7 +785,7 @@ namespace jVision.Server.Download
             if (domain.Length > 0)
             {
                 sb.Append(FormattableString.Invariant(
-                    $"<text x=\"{cx}\" y=\"{labelY + 18}\" text-anchor=\"middle\" font-size=\"12\" fill=\"#111\">{XmlEscape(domain)}</text>"));
+                    $"<text x=\"{cx}\" y=\"{labelY + 22}\" text-anchor=\"middle\" font-size=\"14\" fill=\"#111\">{XmlEscape(domain)}</text>"));
             }
 
             sb.Append($"</g>\n");
@@ -873,7 +969,7 @@ namespace jVision.Server.Download
 
                 // Attacker box (dashed swimlane) + hooded-figure monitor icon
                 // child so the drawio file carries the same artwork as the PNG.
-                DrawioVertex(w, "attacker", "1", "Middleast-2",
+                DrawioVertex(w, "attacker", "1", "Finals-2",
                     "swimlane;html=1;fontStyle=1;startSize=28;fillColor=none;strokeColor=#333333;strokeWidth=1.4;dashed=1;dashPattern=4 3;fontColor=#111111;fontSize=16;",
                     layout.AttackerX, AttackerTopY, AttackerW, AttackerH);
                 // Icon is drawn with coordinates relative to its parent cell

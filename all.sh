@@ -1433,6 +1433,25 @@ fi
 
 hash -r
 
+# ---------------------------------------------------------------------------
+# JYTHON ENCODING GUARD - last-chance fix for burp_logger.py
+# ---------------------------------------------------------------------------
+# Jython 2.7 refuses to parse any .py file containing a non-ASCII byte unless
+# one of the first two lines matches PEP 263's coding declaration. The source
+# at $SCRIPT_DIR/burp_logger.py has it on line 1 and burp_logging.sh does a
+# plain cp, so the installed copy should be fine. But operators who patch
+# the installed copy in place, or carry one over from an older run, can land
+# a burp_logger.py without the declaration - and Jython then silently fails
+# to load the extension, which is exactly what makes the whole engagement
+# HTTP log go missing. So re-check the installed file at the end of all.sh
+# and prepend the declaration iff it is not already in the first two lines.
+_BURP_EXT="$USER_HOME/.BurpSuite/burp_logger.py"
+if [ -f "$_BURP_EXT" ] && ! head -n 2 "$_BURP_EXT" | grep -qE 'coding[:=][[:space:]]*utf-?8'; then
+    sed -i '1i # -*- coding: utf-8 -*-' "$_BURP_EXT"
+    print_success "UTF-8 coding declaration prepended to $_BURP_EXT"
+fi
+unset _BURP_EXT
+
 echo -e "\n${GREEN}"
 echo "╔═══════════════════════════════════════════════════════╗"
 echo "║     Installation Complete - verifying...               ║"

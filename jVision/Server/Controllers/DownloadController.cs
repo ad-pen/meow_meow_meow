@@ -5,7 +5,6 @@ using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
-using ClosedXML.Excel;
 using Microsoft.AspNetCore.Mvc;
 using jVision.Server.Download;
 using jVision.Server.Data;
@@ -129,131 +128,121 @@ namespace jVision.Server.Controllers
             return alias;
         }
 
+        // GET /download/all -- deliberately minimal export. Previously this
+        // zip contained everything in the DB (full credentials with passwords
+        // in-line, scratchpad, custom tabs, logs, scan XMLs, uploader info,
+        // the alias map). That shape is dangerous: a leaked export leaks
+        // real secrets. The new policy is "only what a report needs, no
+        // secrets":
+        //   credentials.json       usernames only (pair -> part before ':';
+        //                          hash-typed entries dropped entirely)
+        //   hosts.json             ip + hostname only
+        //   team-ips.json          per-operator connection records (operator
+        //                          names rewritten to memberN)
+        //   created-accounts.json  accounts we created, WITHOUT the password
+        //                          field (CreatedBy also rewritten)
+        //   attack-path.svg        numbered kill-chain tree
+        //   topology.svg           plain network topology (no pivot arrows)
+        //   topology.drawio        editable topology (app.diagrams.net)
+        //
+        // There is no PNG topology in the zip: the server has no image
+        // library and the UI's PNG button already rasterises the SVG client-
+        // side via JS. The SVG we include is byte-for-byte what the PNG
+        // button converts, so an operator who wants PNG hits the button or
+        // runs any svg->png tool against topology.svg.
+        //
+        // Operator anonymisation stays (team-ips, created-accounts.CreatedBy):
+        // the alias MAP file is NOT included, so the receiver sees memberN
+        // without a way to resolve it back. The /download/alias-map endpoint
+        // still exists for internal UI use.
         [HttpGet("all")]
         public async Task<IActionResult> DownloadAll()
         {
-            var boxes = await _context.Boxes.Include(i => i.Services).ToListAsync();
+            var boxes = await _context.Boxes.ToListAsync();
             var creds = await _context.Cred.ToListAsync();
-            var logs  = await _context.LogEntry.OrderBy(l => l.Timestamp).ToListAsync();
-            var scratch = await _context.ScratchPage.OrderBy(p => p.Title).ToListAsync();
-            var tabs = await _context.CustomTab.OrderBy(t => t.CreatedAt).ToListAsync();
             var teamIps = await _context.TeamIp.ToListAsync();
-            var scanUploads = await _context.ScanUpload.ToListAsync();
+            var createdAccounts = await _context.CreatedAccount.ToListAsync();
 
-            // Build ONE alias map from every source of operator names in the
-            // DB. Alphabetical for stable output across re-runs.
+            // Alias map built from the only two sources that remain in the
+            // export (team-ips, created-accounts). Alphabetical for stable
+            // output. Kept SERVER-SIDE only -- not written into the zip.
             var allOps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var l in logs)    if (!string.IsNullOrEmpty(l.Operator))  allOps.Add(l.Operator);
-            foreach (var s in scratch) if (!string.IsNullOrEmpty(s.UpdatedBy)) allOps.Add(s.UpdatedBy);
-            foreach (var t in tabs)    { if (!string.IsNullOrEmpty(t.CreatedBy)) allOps.Add(t.CreatedBy);
-                                         if (!string.IsNullOrEmpty(t.UpdatedBy)) allOps.Add(t.UpdatedBy); }
-            foreach (var t in teamIps) if (!string.IsNullOrEmpty(t.Operator))  allOps.Add(t.Operator);
-            foreach (var u in scanUploads) if (!string.IsNullOrEmpty(u.Uploader)) allOps.Add(u.Uploader);
-
+            foreach (var t in teamIps) if (!string.IsNullOrEmpty(t.Operator)) allOps.Add(t.Operator);
+            foreach (var a in createdAccounts) if (!string.IsNullOrEmpty(a.CreatedBy)) allOps.Add(a.CreatedBy);
             var alias = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             int i = 1;
             foreach (var op in allOps.OrderBy(o => o, StringComparer.OrdinalIgnoreCase))
                 alias[op] = $"member{i++}";
+            string A(string name) => name != null && alias.TryGetValue(name, out var m) ? m : name;
 
-            string A(string name)  => name != null && alias.TryGetValue(name, out var m) ? m : name;
-            string SC(string text) => ScrubText(text, alias);
+            // Username extraction: a Cred.Text of "alice:hunter2" -> "alice".
+            // An entry whose Type contains "hash" is dropped entirely to honour
+            // the "no mentions of passwords or hashes" rule -- a bare hash
+            // has no colon and would otherwise be exported as if it were a
+            // username.
+            static string UsernameOnly(string text)
+            {
+                if (string.IsNullOrEmpty(text)) return text;
+                int idx = text.IndexOf(':');
+                return idx >= 0 ? text.Substring(0, idx) : text;
+            }
+            bool IsHashType(string type) =>
+                !string.IsNullOrEmpty(type) &&
+                type.IndexOf("hash", StringComparison.OrdinalIgnoreCase) >= 0;
 
             var ms = new MemoryStream();
             using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
             {
-                WriteJsonEntry(zip, "boxes.json", boxes.Select(b => new {
-                    b.BoxId, b.Ip, b.Hostname, b.State, b.Os, b.Subnet, b.Standing,
-                    Comments = SC(b.Comments),
-                    Services = b.Services?.Select(s => new { s.Port, s.Protocol, s.State, s.Name, s.Version, Script = SC(s.Script) })
-                }));
-                WriteJsonEntry(zip, "credentials.json", creds.Select(c => new {
-                    c.CredId, Text = SC(c.Text), c.Type, c.Source, c.Verified, Origin = A(c.Origin)
-                }));
-                WriteJsonEntry(zip, "scratchpad.json", scratch.Select(s => new {
-                    s.ScratchPageId, s.Title, Content = SC(s.Content),
-                    UpdatedBy = A(s.UpdatedBy), s.UpdatedAt
-                }));
-                WriteJsonEntry(zip, "custom-tabs.json", tabs.Select(t => new {
-                    t.CustomTabId, t.Title, t.Icon, Content = SC(t.Content),
-                    CreatedBy = A(t.CreatedBy), t.CreatedAt,
-                    UpdatedBy = A(t.UpdatedBy), t.UpdatedAt
-                }));
+                WriteJsonEntry(zip, "hosts.json", boxes
+                    .OrderBy(b => b.Ip, StringComparer.OrdinalIgnoreCase)
+                    .Select(b => new { b.Ip, b.Hostname }));
+
+                WriteJsonEntry(zip, "credentials.json", creds
+                    .Where(c => !IsHashType(c.Type))
+                    .Select(c => new {
+                        Username = UsernameOnly(c.Text),
+                        c.Type, c.Source, c.Verified, c.Origin
+                    }));
+
                 WriteJsonEntry(zip, "team-ips.json", teamIps.Select(t => new {
-                    t.TeamIpId, Operator = A(t.Operator), t.Ip, t.FirstSeen, t.LastSeen
-                }));
-                WriteJsonEntry(zip, "scan-uploads-index.json", scanUploads.Select(s => new {
-                    s.ScanUploadId, s.FileName, Uploader = A(s.Uploader),
-                    Note = SC(s.Note), s.UploadedAt, s.SizeBytes
+                    Operator = A(t.Operator), t.Ip, t.FirstSeen, t.LastSeen
                 }));
 
-                // Alias map so the reader can still cross-reference if they
-                // need to (kept in a separate file so a casual glance at the
-                // per-entity files stays anonymous).
-                WriteJsonEntry(zip, "operator-alias-map.json",
-                    alias.OrderBy(kv => kv.Value).Select(kv => new { Alias = kv.Value, WasName = kv.Key }));
+                WriteJsonEntry(zip, "created-accounts.json", createdAccounts.Select(a => new {
+                    a.Ip, a.Service, a.Username, a.Privilege, a.Notes,
+                    CreatedBy = A(a.CreatedBy), a.CreatedAt
+                    // Password INTENTIONALLY omitted.
+                }));
 
-                // Topology exports
-                var edges = _context.PivotEdge.ToList();
-                var svg = TopologyRenderer.RenderSvg(boxes, edges);
-                WriteBytesEntry(zip, "topology.svg", svg);
-                var drawio = TopologyRenderer.RenderDrawio(boxes);
+                // Topology exports -- same renderers the standalone endpoints use.
+                // Plain SVG (no arrows) so this doubles as "clean report figure".
+                var allBoxesWithServices = await _context.Boxes.Include(b => b.Services).ToListAsync();
+                var edges = _context.PivotEdge.OrderBy(e => e.CreatedAt).ToList();
+                var topoSvg = TopologyRenderer.RenderSvg(allBoxesWithServices, null);
+                WriteBytesEntry(zip, "topology.svg", topoSvg);
+                var drawio = TopologyRenderer.RenderDrawio(allBoxesWithServices);
                 WriteBytesEntry(zip, "topology.drawio", drawio);
+                var pathSvg = AttackPathRenderer.RenderSvg(allBoxesWithServices, edges);
+                WriteBytesEntry(zip, "attack-path.svg", pathSvg);
 
-                // Logs XLSX (anonymized -- reuses the shared alias map so a
-                // sheet name matches the same alias used in the JSON files).
-                var xlsx = BuildLogsWorkbook(logs, alias);
-                WriteBytesEntry(zip, "logs.xlsx", xlsx);
-
-                // Raw scan XMLs (each user-uploaded scan). Skip any whose
-                // on-disk file went missing so a stray delete doesn't tank
-                // the whole export.
-                foreach (var s in scanUploads)
-                {
-                    if (string.IsNullOrEmpty(s.StoredPath) || !System.IO.File.Exists(s.StoredPath))
-                        continue;
-                    var safeName = MakeSafeFileName(s.FileName ?? $"scan-{s.ScanUploadId}.xml");
-                    var entry = zip.CreateEntry($"scans/{s.ScanUploadId}-{safeName}", CompressionLevel.Optimal);
-                    using var es = entry.Open();
-                    using var fs = System.IO.File.OpenRead(s.StoredPath);
-                    await fs.CopyToAsync(es);
-                }
-
-                // README so whoever unzips this knows what they're looking at.
                 var readme = "jVision export — " +
                              DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm 'UTC'") + "\n\n" +
-                             "boxes.json                 — host inventory + services\n" +
-                             "credentials.json           — captured credentials\n" +
-                             "scratchpad.json            — shared team notes\n" +
-                             "custom-tabs.json           — user-defined nav tabs\n" +
-                             "team-ips.json              — operator connection records\n" +
-                             "scan-uploads-index.json    — metadata for the scans/ folder\n" +
-                             "topology.svg               — rendered network topology\n" +
-                             "topology.drawio            — editable topology (app.diagrams.net)\n" +
-                             "logs.xlsx                  — bash + burp logs\n" +
-                             "operator-alias-map.json    — memberN -> real name mapping\n" +
-                             "scans/                     — original uploaded nmap XMLs\n\n" +
-                             "All operator names in the per-entity files are rewritten to\n" +
-                             "member1, member2, ... — the mapping lives in operator-alias-map.json.\n" +
-                             "Raw scan XMLs under scans/ are the original nmap output and are NOT rewritten.\n";
+                             "hosts.json             — ip + hostname of every known box\n" +
+                             "credentials.json       — usernames only (no passwords, no hashes)\n" +
+                             "team-ips.json          — operator connection records (operator anonymised as memberN)\n" +
+                             "created-accounts.json  — accounts we created (NO password field)\n" +
+                             "attack-path.svg        — numbered kill-chain tree\n" +
+                             "topology.svg           — network topology (plain)\n" +
+                             "topology.drawio        — editable topology (app.diagrams.net)\n\n" +
+                             "This export omits raw logs, scratchpad, custom tabs, scan XMLs, and the\n" +
+                             "operator alias map on purpose. Open topology.svg in a browser and\n" +
+                             "\"Save As PNG\" if a raster is needed.\n";
                 WriteBytesEntry(zip, "README.txt", Encoding.UTF8.GetBytes(readme));
             }
 
             ms.Position = 0;
             var name = $"jvision-{DateTime.UtcNow:yyyy-MM-dd-HHmm}.zip";
             return File(ms.ToArray(), "application/zip", name);
-        }
-
-        // Word-boundary, case-insensitive rewrite of every alias key. Same
-        // strategy as LogsController.ScrubLine so a name embedded in freeform
-        // content ("ssh alice@bastion") becomes "ssh member1@bastion".
-        private static string ScrubText(string s, Dictionary<string, string> alias)
-        {
-            if (string.IsNullOrEmpty(s) || alias.Count == 0) return s;
-            foreach (var kv in alias)
-                s = System.Text.RegularExpressions.Regex.Replace(
-                    s, @"\b" + System.Text.RegularExpressions.Regex.Escape(kv.Key) + @"\b",
-                    kv.Value, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            return s;
         }
 
         private static void WriteJsonEntry(ZipArchive zip, string name, object payload)
@@ -271,55 +260,6 @@ namespace jVision.Server.Controllers
             es.Write(bytes, 0, bytes.Length);
         }
 
-        private static string MakeSafeFileName(string name)
-        {
-            foreach (var c in Path.GetInvalidFileNameChars())
-                name = name.Replace(c, '_');
-            return name;
-        }
-
-        // Mirrors LogsController.Export layout (one sheet per operator, bash |
-        // burp columns). Takes an alias map so the sheet names match the
-        // memberN pseudonyms used across the rest of the zip.
-        private static byte[] BuildLogsWorkbook(List<LogEntry> all, Dictionary<string, string> sharedAlias)
-        {
-            using var wb = new XLWorkbook();
-            if (all.Count == 0)
-            {
-                wb.Worksheets.Add("logs").Cell(1, 1).Value = "no logs";
-            }
-            else
-            {
-                // If callers didn't supply an alias for an operator (e.g. logs
-                // seeded before other tables existed), fall back to a per-op
-                // pseudonym starting after the shared range.
-                var alias = new Dictionary<string, string>(sharedAlias, StringComparer.OrdinalIgnoreCase);
-                int next = alias.Count + 1;
-                foreach (var op in all.Select(l => l.Operator ?? "unknown").Distinct())
-                    if (!alias.ContainsKey(op)) alias[op] = $"member{next++}";
-
-                foreach (var g in all.GroupBy(l => l.Operator ?? "unknown"))
-                {
-                    var ws = wb.Worksheets.Add(alias[g.Key]);
-                    ws.Cell(1, 1).Value = "bash";
-                    ws.Cell(1, 2).Value = "burp";
-                    ws.Row(1).Style.Font.Bold = true;
-                    var bash = g.Where(l => l.Source == "zsh").ToList();
-                    var burp = g.Where(l => l.Source == "burp").ToList();
-                    for (int i = 0; i < bash.Count; i++)
-                        ws.Cell(i + 2, 1).Value = ScrubText($"[{bash[i].Timestamp.ToLocalTime():yyyy-MM-dd HH:mm:ss}] {bash[i].Line}", alias);
-                    for (int i = 0; i < burp.Count; i++)
-                        ws.Cell(i + 2, 2).Value = ScrubText($"[{burp[i].Timestamp.ToLocalTime():yyyy-MM-dd HH:mm:ss}] {burp[i].Line}", alias);
-                    ws.Column(1).Width = 90;
-                    ws.Column(2).Width = 90;
-                    ws.SheetView.FreezeRows(1);
-                }
-            }
-            using var ms = new MemoryStream();
-            wb.SaveAs(ms);
-            return ms.ToArray();
-        }
-
         private FileResult CreateTopology(List<Box> bl)
         {
             var subnets = bl.Select(i => i.Subnet).Distinct().ToList();
@@ -331,8 +271,8 @@ namespace jVision.Server.Controllers
                 {"default","verticalLabelPosition=bottom;html=1;verticalAlign=top;align=center;strokeColor=none;fillColor=#00BEF2;shape=mxgraph.azure.computer;pointerEvents=1;" },
                 {"sunet", "swimlane;html=1;fontStyle=1;startSize=60;strokeColor=#3F7DE0;fillColor=#3f7de0;collapsible=0;fontColor=#ffffff;fontSize=18;whiteSpace=wrap;html=1;" },
                 {"rekt","shape=rectangle;fillColor=#3F7DE0;strokeColor=#3F7DE0;fontSize=14;fontColor=#FFFFFF;aspect=fixed;align=center;whiteSpace=wrap;html=1" },
-                {"Windows","image;sketch=0;aspect=fixed;html=1;points=[];align=center;fontSize=14;image=img/lib/mscae/VirtualMachineWindows.svg;" },
-                {"Linux","image;sketch=0;aspect=fixed;html=1;points=[];align=center;fontSize=14;image=img/lib/mscae/VM_Linux.svg;" }
+                {"Windows","image;sketch=0;aspect=fixed;html=1;points=[];align=center;fontSize=12;image=img/lib/mscae/VirtualMachineWindows.svg;" },
+                {"Linux","image;sketch=0;aspect=fixed;html=1;points=[];align=center;fontSize=12;image=img/lib/mscae/VM_Linux.svg;" }
             };
             List<string> config = new List<string>
             {
@@ -361,7 +301,7 @@ namespace jVision.Server.Controllers
             myExport.AddContent(config);
             var attacker_parent = new List<Topology>
             {
-                new Topology{id="attacker_parent",name="Middleast-2", refs="router",cat="sunet",width="180",height="200",parent="",identity="attacker_parent" }
+                new Topology{id="attacker_parent",name="Attacker Network", refs="router",cat="sunet",width="180",height="200",parent="",identity="attacker_parent" }
             };
             myExport.AddRows(attacker_parent);
             var attacker_record = new List<Topology>
@@ -380,7 +320,7 @@ namespace jVision.Server.Controllers
                 var subnet_boxes = bl.Where(s => s.Subnet.Equals(subnet)).ToList();
                 var subnet_parent = new List<Topology>
                 {
-                    new Topology{id=subnet,name=$"CHANGE ME<br>{subnet}",refs="",cat="sunet",width="640",height="400",parent="",identity=subnet}
+                    new Topology{id=subnet,name=$"CHANGE ME<br>{subnet}",refs="",cat="sunet",width="580",height="360",parent="",identity=subnet}
                 };
                 myExport.AddRows(subnet_parent);
                 foreach(var box in subnet_boxes)
@@ -388,7 +328,7 @@ namespace jVision.Server.Controllers
                     var os = string.IsNullOrEmpty(box.Os) ? "default" : box.Os;
                     var comp_record = new List<Topology>
                     {
-                        new Topology{id=$"subnet{box.Ip}", name=$"{box.Hostname}<br>{box.Ip}",refs="",cat=os,width="100",height="84",parent="",identity=$"subnet{box.Ip}"}
+                        new Topology{id=$"subnet{box.Ip}", name=$"{box.Hostname}<br>{box.Ip}",refs="",cat=os,width="82",height="72",parent="",identity=$"subnet{box.Ip}"}
                     };
                     myExport.AddRows(comp_record);
                 }

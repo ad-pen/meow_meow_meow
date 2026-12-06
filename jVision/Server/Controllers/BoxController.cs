@@ -186,23 +186,30 @@ namespace jVision.Server.Controllers
             return NoContent();
         }
 
-        [HttpDelete]
-        public async Task<IActionResult> DeleteBox()
-        {
-            _context.Boxes.RemoveRange(_context.Boxes);
-            await _context.SaveChangesAsync();
-            return NoContent();
-        }
-
-        [HttpDelete("{id}")]
+        // Single-host delete. The old [HttpDelete] with no id used to wipe the
+        // whole table, which was both surprising (no confirmation at the API
+        // level) and useless as a per-row action. The nuke-all behavior has
+        // moved to DELETE /box/all below, and this endpoint now does what the
+        // UI's per-row delete button expects.
+        [HttpDelete("{id:int}")]
         public async Task<IActionResult> DeleteBox(int id)
         {
             var box = await _context.Boxes.Include(b => b.Services).FirstOrDefaultAsync(b => b.BoxId == id);
             if (box == null) return NotFound();
-            if (box.Services != null) _context.RemoveRange(box.Services);
             _context.Boxes.Remove(box);
             await _context.SaveChangesAsync();
-            await _hubContext.Clients.All.BoxAdded();
+            await _hubContext.Clients.All.BoxDeleted(id);
+            return NoContent();
+        }
+
+        // Nuke every host. Separate route so a stray DELETE /box can't do this
+        // by accident. The UI gates this behind a confirm dialog.
+        [HttpDelete("all")]
+        public async Task<IActionResult> DeleteAllBoxes()
+        {
+            _context.Boxes.RemoveRange(_context.Boxes);
+            await _context.SaveChangesAsync();
+            await _hubContext.Clients.All.BoxesCleared();
             return NoContent();
         }
         private bool BoxExists(int id)
