@@ -27,6 +27,16 @@ print_warning() { echo -e "${YELLOW}[!]${NC} $1"; }
 fin_msg() {
     echo -e "\n${GREEN}#################################${NC}"
     echo -e "${GREEN}  $1 DONE${NC}"
+    # OPT-IN phase timing: set TIME_PHASES=1 to print how long each section took
+    # plus a running total. OFF by default on purpose - the normal run's output is
+    # the artifact we hand the client, and it should not carry benchmark noise.
+    # SECONDS is the shell builtin (seconds since this process started).
+    if [ "${TIME_PHASES:-0}" = "1" ]; then
+        local now=$SECONDS d=$(( SECONDS - ${_FIN_LAST:-0} ))
+        printf "${GREEN}  [+%dm%02ds this phase | %dm%02ds total]${NC}\n" \
+               $((d/60)) $((d%60)) $((now/60)) $((now%60))
+        _FIN_LAST=$now
+    fi
     echo -e "${GREEN}#################################${NC}\n"
 }
 
@@ -150,9 +160,16 @@ fi
 # terminal this repo's own NEXT STEPS tells the operator to use for jVision
 # while all.sh churns. With it, apt waits for the lock instead of failing.
 _apt_get_install() {
+    # --force-unsafe-io: dpkg fsync()s after every unpacked file for crash-safety
+    # we do not need on a throwaway engagement VDI. On an install-heavy run (this
+    # script unpacks tens of thousands of files - metasploit, libreoffice, azure-cli)
+    # that is a large, free speedup, and it compounds with the batching in
+    # apt_install below. The only thing it trades away is recoverability across a
+    # power-cut mid-unpack, which on a rebuildable box is worth nothing.
     sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
          -o Dpkg::Options::=--force-confdef \
          -o Dpkg::Options::=--force-confold \
+         -o Dpkg::Options::=--force-unsafe-io \
          -o DPkg::Lock::Timeout=600 -o Acquire::Retries=3 \
          $APT_IPV4 "$@"
 }
@@ -200,27 +217,68 @@ _apt_retry_once() {
 # file; one was handled and one was not. An upgrade that silently does not happen
 # is quieter than a failed install but it still means the box is not what the
 # manifest says it is.
+# BATCH FIRST, ISOLATE ON FAILURE. This used to run one apt-get per package - ~60
+# serial transactions, each re-running the solver and re-firing dpkg triggers
+# (man-db, mime, ...). Batching into TWO transactions (one install, one upgrade)
+# pays the solver and trigger cost once instead of per package; on the test box
+# that is the difference between re-building the man-db index sixty times and once.
+#
+# The per-package loop existed ONLY to attribute a failure to a specific package
+# for APT_FAILED/APT_STALE. That diagnostic is preserved exactly: a batch failure
+# falls back to the old one-by-one pass over just that batch, so the culprit is
+# still named - we only pay the slow path when something is actually broken, which
+# the retry notes show is a minority of runs. Net installed set is identical.
+#
+# apt-get install --only-upgrade on an already-current package is a success no-op,
+# so a mixed upgrade batch does not fail just because most packages are current -
+# it only fails on a fetch fault, which is exactly when the fallback earns its keep.
 apt_install() {
-    local pkg
+    local pkg present=() missing=()
     for pkg in "$@"; do
-        if dpkg -s "$pkg" &>/dev/null; then
-            if _apt_get_install --only-upgrade "$pkg"; then
-                print_success "$pkg present (upgraded if newer was available)"
-            elif _apt_retry_once "$pkg upgrade" --only-upgrade "$pkg"; then
-                print_success "$pkg present (upgraded on retry)"
-            else
-                print_warning "$pkg present but upgrade failed after a retry (keeping what is there)"
-                APT_STALE+=("$pkg")
-            fi
-        elif _apt_get_install "$pkg"; then
-            print_success "$pkg installed"
-        elif _apt_retry_once "$pkg" "$pkg"; then
-            print_success "$pkg installed (on retry)"
-        else
-            print_warning "$pkg FAILED to install (after a retry)"
-            APT_FAILED+=("$pkg")
-        fi
+        if dpkg -s "$pkg" &>/dev/null; then present+=("$pkg"); else missing+=("$pkg"); fi
     done
+
+    # --- fresh installs: one transaction, per-package fallback on failure -------
+    if [ ${#missing[@]} -gt 0 ]; then
+        if _apt_get_install "${missing[@]}"; then
+            for pkg in "${missing[@]}"; do print_success "$pkg installed"; done
+        elif _apt_retry_once "batch install (${#missing[@]} pkgs)" "${missing[@]}"; then
+            for pkg in "${missing[@]}"; do print_success "$pkg installed (on retry)"; done
+        else
+            print_warning "batch install failed - retrying each package to isolate the culprit(s)"
+            for pkg in "${missing[@]}"; do
+                if _apt_get_install "$pkg"; then
+                    print_success "$pkg installed"
+                elif _apt_retry_once "$pkg" "$pkg"; then
+                    print_success "$pkg installed (on retry)"
+                else
+                    print_warning "$pkg FAILED to install (after a retry)"
+                    APT_FAILED+=("$pkg")
+                fi
+            done
+        fi
+    fi
+
+    # --- upgrades of already-present packages: same shape -----------------------
+    if [ ${#present[@]} -gt 0 ]; then
+        if _apt_get_install --only-upgrade "${present[@]}"; then
+            for pkg in "${present[@]}"; do print_success "$pkg present (upgraded if newer was available)"; done
+        elif _apt_retry_once "batch upgrade (${#present[@]} pkgs)" --only-upgrade "${present[@]}"; then
+            for pkg in "${present[@]}"; do print_success "$pkg present (upgraded on retry)"; done
+        else
+            print_warning "batch upgrade failed - retrying each package to isolate the culprit(s)"
+            for pkg in "${present[@]}"; do
+                if _apt_get_install --only-upgrade "$pkg"; then
+                    print_success "$pkg present (upgraded if newer was available)"
+                elif _apt_retry_once "$pkg upgrade" --only-upgrade "$pkg"; then
+                    print_success "$pkg present (upgraded on retry)"
+                else
+                    print_warning "$pkg present but upgrade failed after a retry (keeping what is there)"
+                    APT_STALE+=("$pkg")
+                fi
+            done
+        fi
+    fi
 }
 
 # Idempotent pip install: skip entirely if the module already imports, so re-runs
@@ -582,7 +640,11 @@ clone_pinned() {
         fi
         print_success "$name cloned at $tag"
     else
-        if ! git clone "$url" "$dir"; then
+        # --depth 1 even when untagged: none of these clones need history (they are
+        # tool checkouts, not something we develop in), and a shallow clone of the
+        # default branch is markedly faster and smaller. record_pin still captures
+        # the exact HEAD sha below, so the pin is no weaker than a full clone was.
+        if ! git clone --depth 1 "$url" "$dir"; then
             print_warning "$name clone failed"
             return 1
         fi

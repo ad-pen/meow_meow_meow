@@ -1843,4 +1843,9 @@ print_warning "  - docker group access   (run docker without sudo)"
 print_warning "  - PATH for ~/go/bin and ~/.local/bin (go & pipx tools)"
 echo ""
 
+if [ "${TIME_PHASES:-0}" = "1" ]; then
+    echo ""
+    print_success "TOTAL wall time: $((SECONDS/60))m$((SECONDS%60))s  (per-phase breakdown above; run with TIME_PHASES=1 bash all.sh)"
+fi
+
 print_success "Good Luck!"
