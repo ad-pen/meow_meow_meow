@@ -55,8 +55,9 @@ Usage: all.sh [--mobile] [--ad-only | --no-ad]
                    This is what almost everyone should run.
 
   --mobile         ALSO install the mobile kit (jadx, apktool, adb, frida-tools,
-                   Android Studio) and clone nuclei-templates.
-                   Adds roughly 2.3 GB of downloads. Mobile/AI owner only.
+                   MobSF, Android Studio) and clone nuclei-templates.
+                   Adds roughly 5 GB of downloads (incl. MobSF ~2.5 GB).
+                   Mobile/AI owner only.
 
   --ad-only        Run ONLY the AD/internal section. This is exactly what
                    running the old ad.sh did, for a box that already has the
@@ -85,6 +86,71 @@ echo "║     PSUT VAPT Team - Full Tool Installation           ║"
 echo "║     Base + web + cloud + OT + reporting + AD          ║"
 echo "╚═══════════════════════════════════════════════════════╝"
 echo -e "${NC}"
+
+# ===========================================================================
+# ENGAGEMENT LOGGING FIRST  - arm it BEFORE installing anything
+# ===========================================================================
+# WHY THIS IS THE FIRST REAL ACTION. Anything you run before command logging is
+# live is absent from the log we hand the client. So we arm the readable command
+# log as step zero, confirm it, announce it, and only THEN install tools.
+#
+# Two things logging is made of, and how each is handled here:
+#   * command logging  (command_logging.sh)  - no sudo, no network, no creds,
+#       idempotent. start.sh already arms it (the normal start.sh -> all.sh
+#       flow), so here we VERIFY and only re-arm if it is missing.
+#   * jVision log-sync (jvis_logsync.sh)      - a daemon that needs jVision
+#       credentials AND a reachable server, so it CANNOT run unattended. Started
+#       here ONLY if JVIS_IP + JVIS_USER are in the environment; otherwise we
+#       print the one command to start it and carry on (the build stays hands-off).
+#   * Burp HTTP logging (burp_logging.sh)     - needs Burp on disk, so it runs at
+#       the START of the install phase (Burp is installed first, ahead of the main
+#       apt list). A combined "command + Burp logging ready" banner prints there.
+#
+# NOTE: the build's OWN output is already captured in all_install.log via tee.
+# The command-logging hook here is for the operator's INTERACTIVE shells, and it
+# goes live in NEW shells (a hook cannot be loaded into this running script).
+print_status "Arming engagement command logging (before any tool install)..."
+bash "$SCRIPT_DIR/command_logging.sh" || print_warning "command_logging.sh reported an issue - see output above"
+
+LOGGING_OK=0
+grep -q "cptc engagement logging" "$USER_HOME/.zshrc" "$USER_HOME/.bashrc" 2>/dev/null && LOGGING_OK=1
+
+# Optional unattended start of the sync daemon - only with creds in the env.
+SYNC_STARTED=0
+if [ -n "${JVIS_IP:-}" ] && [ -n "${JVIS_USER:-}" ]; then
+    print_status "Starting jVision log-sync (JVIS_IP/JVIS_USER provided)..."
+    if bash "$SCRIPT_DIR/jvis_logsync.sh" start -i "$JVIS_IP" -u "$JVIS_USER" ${JVIS_PORT:+-p "$JVIS_PORT"}; then
+        SYNC_STARTED=1
+    else
+        print_warning "jVision log-sync failed to start - start it by hand later (see below)"
+    fi
+fi
+
+echo -e "\n${GREEN}"
+echo "╔═══════════════════════════════════════════════════════╗"
+if [ "$LOGGING_OK" -eq 1 ]; then
+    echo "║   ENGAGEMENT LOGGING ARMED  -  safe to proceed        ║"
+else
+    echo "║   LOGGING NOT ARMED  -  FIX BEFORE YOU RELY ON IT     ║"
+fi
+echo "╚═══════════════════════════════════════════════════════╝"
+echo -e "${NC}"
+if [ "$LOGGING_OK" -eq 1 ]; then
+    print_success "Command logging installed -> $USER_HOME/.zsh_history_readable (zsh + bash)"
+    print_warning "Goes LIVE in NEW shells (a hook cannot load into this running script)."
+    print_status  "This build's own output is captured in $LOG_FILE."
+    print_status  "Burp HTTP logging wires in automatically after Burp installs (later)."
+else
+    print_error   "command logging block missing after running command_logging.sh - read its output above."
+fi
+if [ "$SYNC_STARTED" -eq 1 ]; then
+    print_success "jVision log-sync daemon started  (status: ./jvis_logsync.sh status)"
+else
+    print_status  "jVision log-sync NOT started - it needs jVision creds + a reachable server."
+    print_status  "  Start it when ready:  ./jvis_logsync.sh start -i <jvis-ip> -u <user>"
+    print_status  "  Or auto-start it here next time:  JVIS_IP=<ip> JVIS_USER=<user> bash all.sh"
+fi
+echo ""
 
 # ---------------------------------------------------------------------------
 # PREFLIGHT
@@ -272,7 +338,66 @@ if [ "$WANT_REST" -eq 0 ]; then
 fi
 
 if [ "$WANT_REST" -eq 1 ]; then
-print_status "Installing APT packages one-by-one (this will take several minutes)..."
+
+# ---------------------------------------------------------------------------
+# BURP + ITS LOGGING  - FIRST in the install phase, so HTTP logging is armed
+# before the long tool pull (moved up from after the main apt list).
+# ---------------------------------------------------------------------------
+# Together with command logging (armed at the very top) this brings the WHOLE
+# engagement-evidence layer up before we spend ~25 min downloading tools. Burp
+# cannot be literally first: it needs a JVM >= 21 (the UnsupportedClassVersion
+# note in lib.sh) and curl, so those two go in here first, then Burp, then the
+# logging extension - install Burp, let its config exist, THEN wire the extension
+# (the order the old start.sh bug taught us). Still gated by WANT_REST, so
+# --ad-only (run on an already-built box) skips it exactly as before.
+print_status "Installing the JDK + curl Burp needs (ahead of the main list)..."
+apt_install openjdk-11-jdk default-jdk curl
+
+print_status "Installing Burp Suite Community (latest, from PortSwigger)..."
+if install_burp_latest; then
+    BURP_OK=1
+else
+    BURP_OK=0
+    print_warning "Burp install failed - the logging extension will be staged anyway"
+    print_warning "  so it is in place once Burp is available."
+fi
+
+# PURGE KALI'S BURP ONLY ONCE OURS IS ON DISK. Two Burps is an EVIDENCE problem:
+# the operator picks "Burp Suite Community" from the menu, gets Kali's copy, and
+# nothing lands in ~/.burp_history_readable. Gated on BURP_OK so that if ours did
+# not land (a 653 MB download can always fail) Kali's older copy stays rather than
+# leaving the box with no Burp at all.
+if [ "$BURP_OK" -eq 1 ] && dpkg -s burpsuite &>/dev/null; then
+    print_status "Removing Kali's packaged Burp (ours is installed, so it is now safe)..."
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y \
+        -o DPkg::Lock::Timeout=600 burpsuite \
+        && print_success "Kali's burpsuite package removed" \
+        || print_warning "Could not purge Kali's burpsuite (non-critical)"
+elif [ "$BURP_OK" -eq 0 ] && dpkg -s burpsuite &>/dev/null; then
+    print_warning "KEEPING Kali's burpsuite package: ours failed to install, so it is"
+    print_warning "  the only Burp on this box. It has NO logging extension - re-run"
+    print_warning "  bash all.sh  once the network is healthy to get ours."
+fi
+
+print_status "Configuring Burp Suite HTTP logging..."
+if bash "$SCRIPT_DIR/burp_logging.sh"; then
+    print_success "Burp logging configured (readable log: $USER_HOME/.burp_history_readable)"
+else
+    print_warning "Burp logging setup reported an issue - see output above"
+fi
+own_user "$USER_HOME/.BurpSuite" 2>/dev/null
+fin_msg 'Burp Suite + engagement logging'
+
+echo -e "\n${GREEN}"
+echo "╔═══════════════════════════════════════════════════════╗"
+echo "║   FULL ENGAGEMENT LOGGING READY  (command + Burp)     ║"
+echo "╚═══════════════════════════════════════════════════════╝"
+echo -e "${NC}"
+print_success "Command log: $USER_HOME/.zsh_history_readable    Burp log: $USER_HOME/.burp_history_readable"
+print_status  "Now installing the rest of the toolset..."
+echo ""
+
+print_status "Installing APT packages (batched; several minutes)..."
 apt_install \
     apt-transport-https libssl-dev mc seclists curl golang gobuster nbtscan \
     onesixtyone oscanner smbclient smbmap smtp-user-enum snmp sslscan sipvicious \
@@ -401,62 +526,6 @@ pip_ensure bs4 beautifulsoup4
 pip_ensure pwn pwntools
 fin_msg 'base Python runtime'
 
-# ---------------------------------------------------------------------------
-# BURP SUITE + ITS LOGGING EXTENSION  - in that order, and both live HERE
-# ---------------------------------------------------------------------------
-# These two moved out of start.sh on purpose. start.sh used to install the Burp
-# LOGGING EXTENSION while Burp itself came from all.sh's apt list much later, so
-# on a fresh box burp_logging.sh ran against a machine with no Burp on it: it
-# could stage the jython jar and the extension, but it had no UserConfig*.json to
-# patch (Burp writes that on first run), so the auto-load registration silently
-# did not happen. The operator then started Burp for the first time, got no
-# extension, and nothing in the logs explained why.
-#
-# ORDER MATTERS AND IS NOW ENFORCED BY SEQUENCE: install Burp, let the config
-# exist, then wire the extension in.
-print_status "Installing Burp Suite Community (latest, from PortSwigger)..."
-if install_burp_latest; then
-    BURP_OK=1
-else
-    BURP_OK=0
-    print_warning "Burp install failed - the logging extension will be staged anyway"
-    print_warning "  so it is in place once Burp is available."
-fi
-
-# PURGE KALI'S BURP ONLY ONCE OURS IS ON DISK.
-# Kali's ISO ships its own `burpsuite` package (2026.3.2-0kali1) with its own menu
-# entry, and two Burps is an EVIDENCE problem: the operator picks "Burp Suite
-# Community" from the application menu, gets Kali's copy, and nothing is written
-# to ~/.burp_history_readable.
-#
-# But this used to run in start.sh, early - and that made a flaky download fatal.
-# On a teammate's run the 653 MB download died at 412 MB with
-#     curl: (56) Recv failure: Connection reset by peer
-# and because Kali's copy had already been purged minutes earlier in start.sh,
-# the finished box had NO Burp at all. Removing the fallback before the
-# replacement exists is only safe if the replacement cannot fail, and a 653 MB
-# download over someone else's network can always fail.
-# So: gated on BURP_OK, and if ours did not land, Kali's older copy stays.
-if [ "$BURP_OK" -eq 1 ] && dpkg -s burpsuite &>/dev/null; then
-    print_status "Removing Kali's packaged Burp (ours is installed, so it is now safe)..."
-    sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y \
-        -o DPkg::Lock::Timeout=600 burpsuite \
-        && print_success "Kali's burpsuite package removed" \
-        || print_warning "Could not purge Kali's burpsuite (non-critical)"
-elif [ "$BURP_OK" -eq 0 ] && dpkg -s burpsuite &>/dev/null; then
-    print_warning "KEEPING Kali's burpsuite package: ours failed to install, so it is"
-    print_warning "  the only Burp on this box. It has NO logging extension - re-run"
-    print_warning "  bash all.sh  once the network is healthy to get ours."
-fi
-
-print_status "Configuring Burp Suite HTTP logging..."
-if bash "$SCRIPT_DIR/burp_logging.sh"; then
-    print_success "Burp logging configured (readable log: $USER_HOME/.burp_history_readable)"
-else
-    print_warning "Burp logging setup reported an issue - see output above"
-fi
-own_user "$USER_HOME/.BurpSuite" 2>/dev/null
-fin_msg 'Burp Suite + engagement logging'
 
 # Download jsmith wordlists
 #git clone https://github.com/insidetrust/statistically-likely-usernames
@@ -893,6 +962,29 @@ if [ "$WANT_MOBILE" -eq 1 ]; then
             fi
         fi
     fi
+
+    # --- MobSF: static + dynamic mobile app analysis (APK/IPA) -------------
+    # Installed as the upstream-recommended Docker image; docker.io is already
+    # in the base apt list. Large (~2.5 GB), which is exactly why it rides with
+    # the rest of the heavy mobile kit behind --mobile. The tag is :latest,
+    # recorded not pinned - same tradeoff as Burp. For a reproducible box, pin a
+    # version tag here (e.g. :v4.3.3) instead.
+    MOBSF_IMG="opensecurity/mobile-security-framework-mobsf:latest"
+    print_status "Pulling MobSF docker image (~2.5 GB): $MOBSF_IMG"
+    # The pull needs the docker daemon; a freshly built box may not have started
+    # it yet (the usermod -aG docker above does not start the service).
+    sudo systemctl enable --now docker 2>/dev/null || sudo service docker start 2>/dev/null || true
+    if sudo docker image inspect "$MOBSF_IMG" &>/dev/null; then
+        print_success "MobSF image already present (skip)"
+        fin_msg 'MobSF'
+    elif sudo docker pull "$MOBSF_IMG"; then
+        print_success "MobSF pulled. Run it with:"
+        print_status  "  sudo docker run -it --rm -p 8000:8000 $MOBSF_IMG   (then browse http://localhost:8000)"
+        fin_msg 'MobSF'
+    else
+        print_warning "MobSF docker pull failed - is the docker daemon up and the network reachable?"
+    fi
+
     fin_msg 'Mobile Tools'
 else
     print_status "Skipping the mobile kit - run with --mobile for jadx/apktool/adb/frida + Android Studio."
@@ -1616,6 +1708,10 @@ if [ "$WANT_MOBILE" -eq 1 ]; then
     check_tool "adb"     "adb version"       "android debug bridge|[0-9]+\\.[0-9]"
     check_tool "frida"   "frida --version"   "[0-9]+\\.[0-9]"
     check_file "/opt/android-studio" "Android Studio"
+    # MobSF lives as a docker image, so the check is "image present", not a CLI.
+    check_cmd  "MobSF docker image" \
+        "sudo docker image inspect opensecurity/mobile-security-framework-mobsf:latest >/dev/null 2>&1 && echo found" \
+        "found"
 fi
 
 print_status "Checking shell helpers..."
@@ -1830,7 +1926,7 @@ echo -e "${YELLOW}║   NEXT STEP                                           ║$
 echo -e "${YELLOW}╚═══════════════════════════════════════════════════════╝${NC}"
 if [ "$WANT_MOBILE" -eq 0 ]; then
     print_status "Mobile/AI owner: this run SKIPPED the mobile kit and nuclei-templates."
-    print_status "  Get them with: bash all.sh --mobile   (adds ~2.3 GB of downloads)"
+    print_status "  Get them with: bash all.sh --mobile   (adds ~5 GB of downloads, incl. MobSF)"
 fi
 if [ "$WANT_AD" -eq 0 ]; then
     print_status "This run SKIPPED the AD/internal section (--no-ad)."
@@ -1842,5 +1938,10 @@ print_warning "  - uniform terminal look (applies to new terminal windows)"
 print_warning "  - docker group access   (run docker without sudo)"
 print_warning "  - PATH for ~/go/bin and ~/.local/bin (go & pipx tools)"
 echo ""
+
+if [ "${TIME_PHASES:-0}" = "1" ]; then
+    echo ""
+    print_success "TOTAL wall time: $((SECONDS/60))m$((SECONDS%60))s  (per-phase breakdown above; run with TIME_PHASES=1 bash all.sh)"
+fi
 
 print_success "Good Luck!"
