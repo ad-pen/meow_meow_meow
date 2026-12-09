@@ -83,7 +83,7 @@ MARKER="cptc engagement logging"
 #
 # The block now carries its revision. A re-run with a NEWER revision backs the
 # rc file up, removes the stale block and installs the current one.
-REDACTOR_REV="2026-12-07"
+REDACTOR_REV="2026-12-09"
 REVMARK="cptc engagement logging rev $REDACTOR_REV"
 
 # Remove an outdated logging block in place, keeping a timestamped backup.
@@ -172,8 +172,9 @@ _cptc_redact() {
     # of one policy leaked on different inputs.) $DEC adds the suffix; the
     # families after $STRONG/$WEAK were missing from both redactors outright.
     local DEC="[A-Za-z0-9_.-]*"
-    # value: bare up to & / quote / space, or a quoted string
-    local KV="=(\x27[^\x27]*\x27|\"[^\"]*\"|[^\&\x27\"[:space:]]+)"
+    # value: bare up to & ; , / quote / space, or a quoted string. The ; and ,
+    # terminators stop one Cookie/CSV pair swallowing the next (`token=a; sess=b`).
+    local KV="=(\x27[^\x27]*\x27|\"[^\"]*\"|[^\&;,\x27\"[:space:]]+)"
     local STRONG="password|passwd|passphrase|passcode|credentials?|secret"
     # short roots take a CLOSED suffix set, not $DEC: the client sells theme-park
     # PASSES, so passType=/passholder=/passenger= must survive as ticketing
@@ -190,12 +191,28 @@ _cptc_redact() {
     # no suffix on the hash roots: `hashtag=` is a marketing field and the client
     # runs campaign hashtags. password_hash=/pwhash= are caught by $STRONG/$WEAK.
     local HASHK="nt[_-]?hash|lm[_-]?hash|ntlm|hash(es|ed)?"
-    local TOKENK="token|bearer|jwt|authorization|oauth|signature|hmac"
+    # payment data -- cardholder data in a deliverable pulls PCI scope. The
+    # ambiguous short roots (pan vs a map pan, cid vs a cidr) go in $EXACTK so a
+    # suffix cannot drag in panel=/cidr=.
+    local PAYK="card[_-]?num(ber)?|cardno|cc[_-]?num(ber)?|cvv2?|cvc2?|security[_-]?code|iban|sort[_-]?code|routing[_-]?number|account[_-]?number"
+    # SAML / WS-Fed / OIDC-logout blobs carry a full authentication context.
+    local SAMLK="samlresponse|samlrequest|saml[_-]?assertion|wresult|id[_-]?token[_-]?hint"
+    # WiFi / IPsec pre-shared key. Matched with a prefix (wpa_psk, wifi_psk) but
+    # no suffix, so pskreporting= keeps its value.
+    local PSKK="wpa[_-]?psk|wifi[_-]?psk|pre[_-]?shared[_-]?key|psk"
+    # token/session take a NARROW suffix, not $DEC: $DEC redacted every field
+    # whose name merely BEGINS with the root (sessionCount=, tokenType= -- an
+    # OAuth response_type we write up). $TS keeps the real ones (access_token,
+    # session_id, JSESSIONID) via a closed credential-ish suffix set. KEEP IN
+    # STEP with burp_logger.py's _TS.
+    local TS="([0-9]+|[_-]?(id|key|value|val|str|string|secret|hash|jwt|bearer|data))?"
+    local TOKENK="bearer|jwt|authorization|oauth|signature|hmac"
     local SESSK="session|sessid|phpsessid|jsessionid"
     # EXACT roots only, delimiter-anchored: this season's client sells tickets,
     # so ticketId=/ticket_type=/parkTicket= are the IDOR evidence the report
-    # needs. Only a bare ticket= is treated as Kerberos. Same for pin= vs mapPin=.
-    local EXACTK="ticket|krbcred|kirbi|ccache|tgt|tgs|pin"
+    # needs. Only a bare ticket= is treated as Kerberos. Same for pin= vs mapPin=,
+    # pan= vs a map pan, cid= vs a cidr.
+    local EXACTK="ticket|krbcred|kirbi|ccache|tgt|tgs|pin|pan|cid|auth"
 
     # ---- flags whose VALUE is a secret, for ANY tool -------------------------
     # 2026-12-07: this list is now anchored on (^|[[:space:]]). It was not, and
@@ -242,16 +259,25 @@ _cptc_redact() {
       s/(($CODES)$DEC)$KV/\\1=[REDACTED]/gI
       s/(($KEYMAT)$DEC)$KV/\\1=[REDACTED]/gI
       s/(($CONNSTR)$DEC)$KV/\\1=[REDACTED]/gI
+      s/(($PAYK)$DEC)$KV/\\1=[REDACTED]/gI
+      s/(($SAMLK)$DEC)$KV/\\1=[REDACTED]/gI
+      s/($PSKK)$KV/\\1=[REDACTED]/gI
       s/(($ANSWER)$DEC)$KV/\\1=[REDACTED]/gI
+      s/((cred|creds)$TS)$KV/\\1=[REDACTED]/gI
       s/($HASHK)$KV/\\1=[REDACTED]/gI
+      s/((token)$TS)$KV/\\1=[REDACTED]/gI
       s/(($TOKENK)$DEC)$KV/\\1=[REDACTED]/gI
-      s/(($SESSK)$DEC)$KV/\\1=[REDACTED]/gI
+      s/(($SESSK)$TS)$KV/\\1=[REDACTED]/gI
       s/((^|[^A-Za-z0-9_.-])($EXACTK))$KV/\\1=[REDACTED]/gI
       s/(x-[a-z-]*(key|token):[[:space:]]*)[^\x27\"]*/\\1[REDACTED]/gI
-      s/(\"[A-Za-z0-9_.-]{0,40}($STRONG|$CODES|$KEYMAT|$CONNSTR|$ANSWER|$TOKENK|$SESSK)$DEC\"[[:space:]]*:[[:space:]]*)\"[^\"]*\"/\\1\"[REDACTED]\"/gI
+      s/(\"[A-Za-z0-9_.-]{0,40}($STRONG|$CODES|$KEYMAT|$CONNSTR|$PAYK|$SAMLK|$ANSWER|$TOKENK)$DEC\"[[:space:]]*:[[:space:]]*)\"[^\"]*\"/\\1\"[REDACTED]\"/gI
+      s/(\"[A-Za-z0-9_.-]{0,40}(token|cred|creds|$SESSK)$TS\"[[:space:]]*:[[:space:]]*)\"[^\"]*\"/\\1\"[REDACTED]\"/gI
       s/(\"[A-Za-z0-9_.-]{0,40}($WEAK)$WSFX\"[[:space:]]*:[[:space:]]*)\"[^\"]*\"/\\1\"[REDACTED]\"/gI
       s/(\"($HASHK|$EXACTK)\"[[:space:]]*:[[:space:]]*)\"[^\"]*\"/\\1\"[REDACTED]\"/gI
       s/[0-9a-fA-F]{32}:[0-9a-fA-F]{32}/[REDACTED-HASH]/g
+      s/\\bTlRMTVNTUA[A-Za-z0-9+\\/=]{16,}/[REDACTED-NTLMSSP]/g
+      s/\\b([0-9]{4}[ -]){3}[0-9]{4}\\b/[REDACTED-PAN]/g
+      s/\\b(gh[posru]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|[sr]k_live_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{30,})/[REDACTED-TOKEN]/g
       s#(/(ticket|krbcred):)[^[:space:]]+#\\1[REDACTED]#g
       s/(doI|YII)[A-Za-z0-9+\/=_-]{60,}/[REDACTED-TICKET]/g
       s/((aws_secret_access_key|aws_session_token|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN)[[:space:]]+)[^[:space:]]+/\\1[REDACTED]/g
@@ -409,7 +435,7 @@ else
 cat <<'EOF'
 
 # >>> cptc engagement logging >>>
-# cptc engagement logging rev 2026-12-07 -- bump REDACTOR_REV in command_logging.sh on any
+# cptc engagement logging rev 2026-12-09 -- bump REDACTOR_REV in command_logging.sh on any
 # change to the redactor, or an already-configured box keeps the old one forever.
 # Grow history so nothing rolls off mid-engagement. In zsh the on-disk cap is
 # SAVEHIST (NOT HISTFILESIZE, which is bash-only); EXTENDED_HISTORY timestamps
@@ -462,7 +488,7 @@ else
 cat <<'EOF'
 
 # >>> cptc engagement logging >>>
-# cptc engagement logging rev 2026-12-07 -- bump REDACTOR_REV in command_logging.sh on any
+# cptc engagement logging rev 2026-12-09 -- bump REDACTOR_REV in command_logging.sh on any
 # change to the redactor, or an already-configured box keeps the old one forever.
 # Grow history so nothing rolls off mid-engagement, and flush each command as it
 # runs (histappend + PROMPT_COMMAND) so a crash still leaves a record.

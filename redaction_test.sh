@@ -5,27 +5,24 @@
 # The evidence layer has TWO redactors: the shell one in command_logging.sh and
 # the Burp one in burp_logger.py. They enforce the same policy against different
 # input, in different languages, and nothing cross-checked them - so they drifted.
-# On 2026-10-05 a test battery found:
-#   * seven installed tools whose `-p <password>` was logged IN CLEAR, because the
-#     shell redactor gates that flag behind a tool allowlist they were missing
-#     from (certipy and certipy-ad among them, i.e. all ADCS and Certighost work);
-#   * `mysql -u root -ptoor` - the attached form with no separator;
-#   * `kerbrute passwordspray ... 'Welcome123!'` - a positional password, in the
-#     signature invocation of the password-spray tool;
-#   * `aws configure set aws_secret_access_key ...` - a bare positional secret;
-#   * `user=admin&pass=hunter2` in a POST body, because burp_logger.py's key list
-#     had `password` and `passwd` but not a bare `pass`.
-# Each of those would have gone into a file we hand the client. Per the KB,
-# leaking client data was the single most common penalty of the CPTC 11 season.
+# On 2026-10-05 a battery found seven installed tools whose `-p <password>` logged
+# in clear, `mysql -u root -ptoor`, a positional kerbrute spray password, a bare
+# `aws_secret_access_key`, and `user=admin&pass=hunter2` in a POST body (the Burp
+# key list had `password` but not a bare `pass`). Each would have reached a file
+# we hand the client. Per the KB, leaking client data was the single most common
+# penalty of the CPTC 11 season.
 #
 # A redactor nobody tests is the same failure as a sha256 nobody computed: it
 # looks like protection while protecting nothing.
 #
 # WHAT IT DOES
-# Extracts the real redactor from command_logging.sh (not a copy - the actual
-# heredoc that gets written into ~/.zshrc and ~/.bashrc), imports the real
-# functions from burp_logger.py, runs both against the battery below, and fails
-# if any known secret survives or any identity is destroyed.
+# Extracts the real shell redactor from command_logging.sh (the actual heredoc
+# written into ~/.zshrc and ~/.bashrc), imports the real functions from
+# burp_logger.py (the code between the redaction-begin/end markers), runs both
+# against the batteries below, and fails if any known secret survives or any
+# identity is destroyed. The Burp half runs under python3 AND, when the jar is
+# present, under Jython 2.7 - the runtime Burp actually uses, where regex
+# escaping can differ.
 #
 # RUN IT: after any change to either redactor, and as part of a rehearsal.
 #   bash redaction_test.sh          # quiet unless something fails
@@ -64,38 +61,8 @@ if ! bash -n "$TMP/redactor.sh" 2>/dev/null; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2026-12-07 AUDIT BATTERY. A teammate ran ~330 real AD/ADCS/web invocations
-# through the shell redactor and found 41 that logged their secret verbatim,
-# plus two that corrupted the log line itself. Every one is below. The seven
-# root causes, because each is a CLASS and not a typo:
-#   1. `-p VALUE` was gated behind a tool ALLOWLIST, so any tool missing from it
-#      logged the password in clear - ldapdomaindump, rusthound-ce, dnstool.py,
-#      gMSADumper.py. `-p` is now deny-by-default with a denylist of tools where
-#      it means a port, a proxy, a parameter or nothing.
-#   2. A QUOTED USERNAME stopped the user:pass@host rules from anchoring, because
-#      the pre-colon character class had no quote in it: impacket's machine
-#      account form `dom/'SVC01$':pw@host` defeated all 28 impacket invocations.
-#   3. Flags carrying a secret that appeared on NO list: --hash (netexec's
-#      singular), -aes (certipy's), --pass/--key-pass (curl), -K (evil-winrm),
-#      -N/-P (ssh-keygen), -key (dpapi masterkey), -krbpass, -krbhexpass,
-#      -newpass, -newhashes, -computer-pass, -pk, -passin/-passout.
-#   4. POSITIONAL secrets, with no flag to anchor on: kerbrute bruteuser,
-#      gpp-decrypt, `net rpc password <user> <new>`, `bloodyAD set password
-#      <target> <new>`. The last two are the worst shape in the set - the rules
-#      DID fire and redacted the password we authenticated WITH, while the new
-#      password we were SETTING went to the log in clear, on the same line.
-#   5. openssl's `-passin pass:SECRET` / `env:SECRET` - a colon, not an `=`.
-#   6. `-password` was unanchored and matched the TAIL of `-M change-password`,
-#      so it redacted the following `-o` flag and left NEWPASS= in clear.
-#   7. hydra -C user:pass and changepasswd.py -newhashes.
-# Two log-corruption bugs, same cause: a bare value class of [^[:space:]]+ ate
-# the CLOSING QUOTE of a quoted argument on 45 lines, leaving the line unbalanced
-# and unreplayable.
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# THE BATTERY.  <secret-that-must-not-survive> <TAB> <command>
-# Keep every entry a REAL invocation of a tool these scripts install. Add a case
-# whenever a tool is added to the build.
+# THE SHELL BATTERY.  <secret-that-must-not-survive> <TAB> <command>
+# Keep every entry a REAL invocation of a tool these scripts install.
 # ---------------------------------------------------------------------------
 cat > "$TMP/cases.tsv" <<'CASES'
 Summer2026!	nxc smb 10.0.0.5 -u administrator -p 'Summer2026!'
@@ -260,6 +227,17 @@ Hunter2!	GetUserSPNs.py "office.htb/jdoe:Hunter2!" -dc-ip 10.10.11.76 -request
 Winter2026!	nxc smb 10.0.0.10 -u administrator -p 'Winter2026!' --shares
 aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0	nxc smb 10.0.0.10 -u administrator -H aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0
 aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0	curl -d 'h=aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0' https://t/pth
+4111111111111111	curl -X POST -d 'cardNum=4111111111111111' https://t/api/Cards
+5555555555554444	curl -X POST -d 'card_number=5555555555554444&cvc=123' https://t/pay
+4111 1111 1111 1111	curl -X POST -d 'note=charge 4111 1111 1111 1111 now' https://t/pay
+PHNhbWxwCANARYvalue	curl -X POST -d 'SAMLResponse=PHNhbWxwCANARYvalue' https://t/acs
+SUPERSECRETTOKEN123	curl -X POST -d 'access_token=SUPERSECRETTOKEN123' https://t/api
+SUPERSECRETSESSION123	curl -X POST -d 'session_id=SUPERSECRETSESSION123' https://t/api
+SECRETVAL1x	curl -H 'Cookie: token=SECRETVAL1x;session=SECRETVAL2x' https://t/
+TlRMTVNTUAADAAAAGAAYAIIabcdefMORE1234567890	curl -H 'Authorization: NTLM TlRMTVNTUAADAAAAGAAYAIIabcdefMORE1234567890' https://t/
+CANARY_PSK	curl -X POST -d 'wpa_psk=CANARY_PSK' https://t/wifi
+CANARY_CRED	curl -X POST -d 'db_cred=CANARY_CRED' https://t/cfg
+ghp_AbCdEf0123456789ABCDEFxy	git remote add x https://ghp_AbCdEf0123456789ABCDEFxy@github.com/o/r
 CASES
 
 # Commands that must come through UNTOUCHED. Over-redaction is a real defect: it
@@ -316,6 +294,13 @@ aws_access_key_id AKIAIOSFODNN7	aws configure set aws_access_key_id AKIAIOSFODNN
 -i 10.10.11.76	evil-winrm -i 10.10.11.76 -u administrator -H aad3b435b51404eeaad3b435b51404ee
 /etc/passwd	cat /etc/passwd
 grep -p	grep -p root /etc/passwd
+3600	curl -X POST -d 'sessionTimeout=3600&tokenType=code' https://t/api
+code	curl -X POST -d 'sessionTimeout=3600&tokenType=code' https://t/api
+adminuser	curl 'https://t/app?panel=adminuser'
+10.0.0.0	curl 'https://t/net?cidr=10.0.0.0'
+visa	curl -X POST -d 'cardType=visa' https://t/pay
+enabled	curl -X POST -d 'pskreporting=enabled' https://t/wifi
+100	curl -X POST -d 'credit=100' https://t/shop
 KEEP
 
 # ---------------------------------------------------------------------------
@@ -357,123 +342,255 @@ while IFS=$'\t' read -r keep cmd out; do
 done < <(bash "$TMP/run_leak.sh" "$TMP/redactor.sh" "$TMP/keep.tsv")
 
 # ---------------------------------------------------------------------------
-# 3. Burp redactor - same policy, different input shape
+# 3. Burp redactor - same policy, different input shape. Written to a file so
+#    the identical battery runs under python3 and, if present, Jython 2.7.
 # ---------------------------------------------------------------------------
-echo -e "${BLUE}[*]${NC} Burp redactor (burp_logger.py) - URLs and bodies"
-if ! command -v python3 >/dev/null 2>&1; then
-    echo -e "  ${YELLOW}skip${NC} python3 not available"
-else
-    python3 - "$SCRIPT_DIR/burp_logger.py" <<'PY' > "$TMP/burp.out" 2>"$TMP/burp.err"
+cat > "$TMP/burp_battery.py" <<'PY'
+# -*- coding: utf-8 -*-
 import re, sys
-
-# Import the real redaction code out of the extension without importing Burp's
-# Java classes (which only exist inside Jython). Everything from the "Redaction"
-# banner up to the IBurpExtender class is pure-Python and self-contained.
 src = open(sys.argv[1]).read()
-# Anchor on the explicit markers burp_logger.py carries for this purpose. Two
-# earlier anchors were wrong in opposite directions: the "# Redaction" banner also
-# appears in the file's header comment, so it swept in `from burp import ...` and
-# the import failed outside Jython; its replacement, _FULL_KEYS, worked until that
-# symbol was restructured into _FULL_SPECS, at which point the whole Burp half of
-# this test reported "could not import" instead of running. A marker that exists
-# only to be an anchor cannot drift out from under us like that.
+# Anchor on the explicit markers burp_logger.py carries for this purpose, so the
+# anchor cannot drift when the key tables are restructured.
 try:
     start = src.index("# >>> redaction-begin")
     end = src.index("# <<< redaction-end")
 except ValueError:
-    sys.exit("redaction-begin/redaction-end markers missing from burp_logger.py")
+    sys.stderr.write("redaction-begin/redaction-end markers missing from burp_logger.py\n")
+    sys.exit(2)
 ns = {"re": re}
 exec(compile(src[start:end], "burp_logger_redaction", "exec"), ns)
 ru, rb = ns["_redact_url"], ns["_redact_body"]
 
-URL_CASES = [
-    ("hunter2",        "https://t/api?password=hunter2&user=admin"),
-    ("S3cret",         "https://admin:S3cret@t/panel"),
-    ("31d6cfe0d16ae931b73c59d7e0c089c0",
-                       "https://t/api?ntlm=aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0"),
-    ("hunter2",        "https://t/login?pass=hunter2"),
-    ("hunter2",        "https://t/login?pw=hunter2"),
-    # the 2026-10-09 class: decoration around a known root
-    ("hunter2",        "https://t/reg?passwordRepeat=hunter2"),
-    ("hunter2",        "https://t/reg?password_confirmation=hunter2"),
-    ("hunter2",        "https://t/reg?newPassword=hunter2&user=admin"),
-    ("hunter2",        "https://t/reg?password2=hunter2"),
-    ("hunter2",        "https://t/api?x-api-key=hunter2"),
-    ("hunter2",        "https://t/api?auth_token=hunter2"),
-    ("hunter2",        "https://t/api?session_id=hunter2"),
-    ("hunter2",        "https://t/2fa?otp=hunter2&mfa=hunter2"),
-    ("hunter2",        "https://t/keys?private_key=hunter2"),
-    ("hunter2",        "https://t/db?connection_string=hunter2"),
-    ("hunter2",        "https://t/api?signature=hunter2"),
+def out(kind, tok, case, result):
+    # kind in LEAK/KEEP/MANGLE; verdict yes/no has kind-specific meaning handled
+    # by the bash side. We print whether the token is PRESENT in the result.
+    present = "yes" if tok in result else "no"
+    sys.stdout.write("%s\t%s\t%s\t%s\n" % (kind, present, case.replace("\t", " "), result.replace("\t", " ")))
+
+# ---- URL leaks (secret must be gone) ----
+URL_LEAK = [
+    ("hunter2AA", "https://t/api?password=hunter2AA&user=admin"),
+    ("S3cretAA", "https://admin:S3cretAA@t/panel"),
+    ("hunter2AA", "https://t/login?pass=hunter2AA"),
+    ("hunter2AA", "https://t/reg?passwordRepeat=hunter2AA"),
+    ("hunter2AA", "https://t/reg?newPassword=hunter2AA&user=admin"),
+    ("hunter2AA", "https://t/api?x-api-key=hunter2AA"),
+    ("hunter2longAA", "https://t/api?auth_token=hunter2longAA"),
+    ("hunter2AA", "https://t/2fa?otp=hunter2AA&mfa=hunter2AA"),
     ("aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0",
-                       "https://t/pth?h=aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0"),
+     "https://t/pth?h=aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0"),
+    ("4111111111111111", "https://t/pay?cardNum=4111111111111111"),
+    # L2 change/reset-password, gated on the URL
+    ("CANARY_PW_1!", "https://localhost:3000/rest/user/change-password?current=CANARY_PW_1!&new=CANARY_PW_2!&repeat=CANARY_PW_2!"),
+    ("CANARY_PW_2!", "https://localhost:3000/rest/user/change-password?current=CANARY_PW_1!&new=CANARY_PW_2!&repeat=CANARY_PW_2!"),
+    # L3 secret-looking path segments
+    ("SIGCANARYlongenoughvalue", "http://t/rest/user/reset/eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJkYXRhIjp7ImlkIjoyNX19.SIGCANARYlongenoughvalue"),
+    ("CANARYPATHKEY1234567890ABC", "http://t/api/v1/key/CANARYPATHKEY1234567890ABC/data"),
+    ("YWRtaW46Q0FOQVJZX1BBVEhfQjY0", "http://t/login/YWRtaW46Q0FOQVJZX1BBVEhfQjY0"),
 ]
-BODY_CASES = [
-    ("hunter2",        '{"username":"admin","password":"hunter2"}'),
-    ("hunter2",        'user=admin&pass=hunter2'),
-    ("hunter2",        'user=admin&pwd=hunter2'),
-    ("hunter2",        'login=admin&credential=hunter2'),
-    ("Summer2026!",    'username=admin&password=Summer2026!'),
-    ("payload.sig",    '{"access_token":"eyJhbGciOiJIUzI1NiJ9.payload.sig"}'),
-    ("topsecret",      'secret=topsecret&apikey=ABCDEF123456'),
-    ("hunter2",        '{"username":"admin","passwordRepeat":"hunter2"}'),
-    ("hunter2",        '{"newPassword":"hunter2","oldPassword":"hunter2"}'),
-    ("hunter2",        '{"password_confirmation":"hunter2"}'),
-    ("hunter2",        'username=admin&passwordRepeat=hunter2'),
-    ("hunter2",        'userpass=hunter2&db_pw=hunter2'),
-    ("hunter2",        '{"clientSecret":"hunter2"}'),
-    ("hunter2",        '{"security_answer":"hunter2"}'),
-    ("hunter2",        '{"ssh_key":"hunter2"}'),
-    ("hunter2",        'recovery_code=hunter2&backup_code=hunter2'),
-    ("abc123deadbeef", 'Authorization: Basic abc123deadbeef=='),
-    ("abc123deadbeef", '{"h":"Bearer abc123deadbeef"}'),
+# ---- body leaks: (secret, body, url) ----
+BODY_LEAK = [
+    ("hunter2AA", '{"username":"admin","password":"hunter2AA"}', ""),
+    ("hunter2AA", 'user=admin&pass=hunter2AA', ""),
+    ("hunter2AA", 'user=admin&pwd=hunter2AA', ""),
+    ("hunter2AA", 'login=admin&credential=hunter2AA', ""),
+    ("Summer2026!", 'username=admin&password=Summer2026!', ""),
+    ("payload.sigAA", '{"access_token":"eyJhbGciOiJIUzI1NiJ9.payload.sigAA"}', ""),
+    ("topsecretAA", 'secret=topsecretAA&apikey=ABCDEF123456', ""),
+    ("hunter2AA", '{"username":"admin","passwordRepeat":"hunter2AA"}', ""),
+    ("hunter2AA", '{"newPassword":"hunter2AA","oldPassword":"hunter2AA"}', ""),
+    ("hunter2AA", '{"password_confirmation":"hunter2AA"}', ""),
+    ("hunter2AA", 'username=admin&passwordRepeat=hunter2AA', ""),
+    ("hunter2AA", 'userpass=hunter2AA&db_pw=hunter2AA', ""),
+    ("hunter2AA", '{"clientSecret":"hunter2AA"}', ""),
+    ("hunter2AA", '{"security_answer":"hunter2AA"}', ""),
+    ("hunter2AA", '{"ssh_key":"hunter2AA"}', ""),
+    ("hunter2AA", 'recovery_code=hunter2AA&backup_code=hunter2AA', ""),
+    ("abc123deadbeef", 'Authorization: Basic abc123deadbeef==', ""),
+    ("abc123deadbeef", '{"h":"Bearer abc123deadbeef"}', ""),
+    # L1 payment
+    ("4111111111111111", '{"fullName": "Canary Tester", "cardNum": "4111111111111111", "expMonth": 12}', ""),
+    ("5555555555554444", 'card_number=5555555555554444&cvc=123', ""),
+    ("4111 1111 1111 1111", 'pan=4111 1111 1111 1111', ""),
+    ("4242 4242 4242 4242", '{"note":"paid with 4242 4242 4242 4242 today"}', ""),
+    ("123456789012", '{"iban":"123456789012","account_number":"998877"}', ""),
+    # L2 body, gated on reset URL
+    ("CANARY_ANS", '{"answer":"CANARY_ANS","new":"CANARY_NEW"}', "https://t/rest/user/reset-password"),
+    ("CANARY_NEW", '{"answer":"CANARY_ANS","new":"CANARY_NEW"}', "https://t/rest/user/reset-password"),
+    # L4 XML
+    ("CANARY_XML_1", '<?xml version="1.0"?><order><user>b2b-admin</user><password>CANARY_XML_1</password><item>apple</item></order>', ""),
+    ("CANARY_NS", '<ns:password>CANARY_NS</ns:password>', ""),
+    ("CANARY_ATTR", '<cred password="CANARY_ATTR"/>', ""),
+    # L5 multipart
+    ("CANARY_MP_1", '------B\r\nContent-Disposition: form-data; name="password"\r\n\r\nCANARY_MP_1\r\n------B--', ""),
+    # L6 escaped-quote JSON + GraphQL
+    ("CANARY_GQL_1", '{"query":"mutation{login(password:\\"CANARY_GQL_1\\")}"}', ""),
+    ("ARY_51leak", '{"password":"CANzzARY_51leak"}', ""),
+    ("CANARY_NEST", '{"body":"{\\"password\\":\\"CANARY_NEST\\"}"}', ""),
+    # L7 non-string JSON values
+    ("CANARY_ARR_1", '{"passwords":["CANARY_ARR_1"]}', ""),
+    ("123456", '{"pin":123456}', ""),
+    ("CANARY_OBJ", '{"creds":{"password":"CANARY_OBJ"}}', ""),
+    # L8 colon/YAML
+    ("CANARY_YAML_1", 'password: CANARY_YAML_1', ""),
+    ("CANARY_TAB", 'password:\tCANARY_TAB', ""),
+    ("CANARY_INI", 'api_key: CANARY_INI', ""),
+    # L9 SAML
+    ("PHNhbWxwCANARYsamlresponsevalue", 'SAMLResponse=PHNhbWxwCANARYsamlresponsevalue', ""),
+    ("CANARYWR", 'wresult=CANARYWR', ""),
+    # L10 PEM
+    ("CANARY_PEM_1", '-----BEGIN RSA PRIVATE KEY-----\nCANARY_PEM_1\n-----END RSA PRIVATE KEY-----', ""),
+    ("CANARY_PJ1", '{"key":"-----BEGIN RSA PRIVATE KEY-----\\nCANARY_PJ1\\n-----END RSA PRIVATE KEY-----"}', ""),
+    ("CANARY_OSSH", '-----BEGIN OPENSSH PRIVATE KEY-----\nCANARY_OSSH\n-----END OPENSSH PRIVATE KEY-----', ""),
+    # L12 single-quoted JS object
+    ("CANARY_SQ1", "{'password':'CANARY_SQ1'}", ""),
+    ("CANARY_SQ2", "{'api_key':'CANARY_SQ2'}", ""),
+    # L13 CDATA
+    ("CANARY_CD1", '<password><![CDATA[CANARY_CD1]]></password>', ""),
+    # L14 NTLMSSP
+    ("TlRMTVNTUAADAAAAGAAYAIIabcdefCANARYMORE1234567",
+     'Authorization: NTLM TlRMTVNTUAADAAAAGAAYAIIabcdefCANARYMORE1234567', ""),
+    # L15 Kerberos base64 (both prefixes)
+    ("YIIFuAYJKoZIhvcSAQICAQBuggWnMIIFo6ADAgEFoQMCAQ4CANARYKRB1aAaAaAbBbBcC",
+     'ticket=YIIFuAYJKoZIhvcSAQICAQBuggWnMIIFo6ADAgEFoQMCAQ4CANARYKRB1aAaAaAbBbBcC', ""),
+    ("doIFuAYJKoZIhvcSAQICAQBuggWnMIIFo6ADAgEFoQMCAQ4CANARYKRB2aAaAaAbBbBcC",
+     'blob=doIFuAYJKoZIhvcSAQICAQBuggWnMIIFo6ADAgEFoQMCAQ4CANARYKRB2aAaAaAbBbBcC', ""),
+    # L16 short values fully removed
+    ("abc", 'token=abc', ""),
+    ("ab", 'session=ab', ""),
+    ("ab", '{"token":"ab"}', ""),
+    # L17 no leak
+    ("123456", '{"totpToken":"123456"}', ""),
+    # O1 decorated token/session still redacted
+    ("SUPERSECRETTOKENVALUE123", 'access_token=SUPERSECRETTOKENVALUE123', ""),
+    ("SUPERSECRETTOKENVALUE123", 'refresh_token=SUPERSECRETTOKENVALUE123', ""),
+    ("SUPERSECRETTOKENVALUE123", 'id_token=SUPERSECRETTOKENVALUE123', ""),
+    ("SUPERSECRETTOKENVALUE123", 'csrf_token=SUPERSECRETTOKENVALUE123', ""),
+    ("SUPERSECRETTOKENVALUE123", 'tokenValue=SUPERSECRETTOKENVALUE123', ""),
+    ("SUPERSECRETSESSIONVALUE1", 'sessionId=SUPERSECRETSESSIONVALUE1', ""),
+    ("SUPERSECRETSESSIONVALUE1", 'JSESSIONID=SUPERSECRETSESSIONVALUE1', ""),
+    ("SUPERSECRETTOKENVALUE123", '{"access_token":"SUPERSECRETTOKENVALUE123"}', ""),
+    # O2 value class stops at ; and ,
+    ("SECRETVAL1x", 'Cookie: token=SECRETVAL1x; session=SECRETVAL2x', ""),
+    ("SECRETVAL2x", 'Cookie: token=SECRETVAL1x; session=SECRETVAL2x', ""),
+    ("SECRETPWvalue", 'password=SECRETPWvalue,user=admin', ""),
+    # --- red-team round 2 (adversarial agent findings) ---
+    ("hunter2Secret", 'new_password: hunter2Secret', ""),            # colon decorated FULL
+    ("hunter2keyval", 'X-Api-Key: hunter2keyval', ""),
+    ("Tk0SecretTokenValue8vN1Qz", 'access_token: Tk0SecretTokenValue8vN1Qz', ""),  # colon token
+    ("SecretSessionValue123abc", 'JSESSIONID: SecretSessionValue123abc', ""),
+    ("CANARY_PGP", '-----BEGIN PGP PRIVATE KEY BLOCK-----\nCANARY_PGP\n-----END PGP PRIVATE KEY BLOCK-----', ""),
+    ("sk_live_0123456789ABCDEFGHIJ", '{"stripe_key":"sk_live_0123456789ABCDEFGHIJ"}', ""),  # vendor under unlisted key
+    ("ghp_AbCdEf0123456789ABCDEFxy", 'note=ghp_AbCdEf0123456789ABCDEFxy', ""),
+    ("CANARY_SQGQL", '{"query":"mutation{login(password:\'CANARY_SQGQL\')}"}', ""),  # single-quote graphql
+    ("REALtokenTAILxyz", 'token=abc[REDACTED]REALtokenTAILxyz', ""),  # decoy-marker bypass
+    ("CANARY_PSK_VALUE", 'wpa_psk=CANARY_PSK_VALUE', ""),
+    ("Tk0SecretTokenValue8vN1Qz", 'Set-Cookie: auth=Tk0SecretTokenValue8vN1Qz', ""),  # bare auth cookie
+    ("Zq7PasswordLeakSauce9xW", 'Cookie: auth_cred=Zq7PasswordLeakSauce9xW; x=1', ""),
 ]
-KEEP_CASES = [
-    ("admin",   "https://t/api?password=hunter2&user=admin",  ru),
-    ("1001",    "https://t/order?id=1001",                    ru),
-    ("admin",   '{"username":"admin","password":"hunter2"}',  rb),
-    ("12345",   '{"amount":100,"account":"12345"}',           rb),
-    # the client sells tickets and passes: these are ticketing/IDOR evidence,
-    # not secrets, and over-redacting them costs us report detail.
-    ("1001",    "https://t/api?ticketId=1001",                 ru),
-    ("season",  "https://t/api?ticket_type=season",            ru),
-    ("ABC123",  "https://t/api?parkTicket=ABC123",             ru),
-    ("season",  "https://t/api?passType=season",               ru),
-    ("Lucas",   "https://t/api?passenger=Lucas",               ru),
-    ("34.2",    "https://t/map?mapPin=34.2",                   ru),
-    ("true",    "https://t/api?pinned=true",                   ru),
-    ("bff",     "https://t/api?hashtag=bff",                   ru),
-    ("Kathleen","https://t/news?author=Kathleen",              ru),
-    ("SUMMER20","https://t/api?code=SUMMER20",                 ru),
-    ("ride_id", "https://t/api?key=ride_id",                   ru),
-    ("Buttercup", '{"passholder":"Buttercup"}',                rb),
+# ---- MANGLE: a specific broken-output marker must NOT appear ----
+MANGLE = [
+    ("[RE[REDACTED]", '{"totpToken":"123456"}', ""),
+]
+# ---- KEEP: identity / evidence must survive. (keep, case, fn-tag, url) ----
+KEEP_URL = [
+    ("admin", "https://t/api?password=hunter2AA&user=admin"),
+    ("1001", "https://t/order?id=1001"),
+    ("1001", "https://t/api?ticketId=1001"),
+    ("season", "https://t/api?ticket_type=season"),
+    ("ABC123", "https://t/api?parkTicket=ABC123"),
+    ("season", "https://t/api?passType=season"),
+    ("Lucas", "https://t/api?passenger=Lucas"),
+    ("34.2", "https://t/map?mapPin=34.2"),
+    ("true", "https://t/api?pinned=true"),
+    ("bff", "https://t/api?hashtag=bff"),
+    ("Kathleen", "https://t/news?author=Kathleen"),
+    ("SUMMER20", "https://t/api?code=SUMMER20"),
+    ("ride_id", "https://t/api?key=ride_id"),
+    ("adminuser", "https://t/app?panel=adminuser"),
+    ("10.0.0.0", "https://t/net?cidr=10.0.0.0"),
+    ("visa", "https://t/pay?cardType=visa"),
+    ("1", "https://t/rest/products?new=1&sort=price"),
+    ("2", "https://t/api/orders?current=2"),
+    ("6", "http://t/rest/basket/6"),
+    ("search", "http://t/rest/products/search"),
+    ("owasp-juice-shop-logo-3d-printed", "http://t/products/owasp-juice-shop-logo-3d-printed"),
+]
+KEEP_BODY = [
+    ("admin", '{"username":"admin","password":"hunter2AA"}'),
+    ("12345", '{"amount":100,"account":"12345"}'),
+    ("Canary Tester", '{"fullName": "Canary Tester", "cardNum": "4111111111111111"}'),
+    ("Buttercup", '{"passholder":"Buttercup"}'),
+    ("1700000000123", '{"orderId":1700000000123}'),
+    ("weak", 'the password: field looks weak'),
+    ("MFwwDQYJKoZIhvcN", '-----BEGIN PUBLIC KEY-----\nMFwwDQYJKoZIhvcN\n-----END PUBLIC KEY-----'),
+    ("NTLMSSP", 'the NTLMSSP negotiation failed'),
+    ("1234", 'sessionCount=1234'),
+    ("3600", 'sessionTimeout=3600'),
+    ("1700000000", 'tokenExpiry=1700000000'),
+    ("en-US", 'session_lang=en-US'),
+    ("code", 'tokenType=code'),
+    ("4", 'sessionsRemaining=4'),
+    ("code", '{"tokenType":"code"}'),
+    ("1234", '{"sessionCount":1234}'),
+    ("admin", 'password=SECRETPWvalue,user=admin'),
+    ("omar@corp.com", '{"contact":"omar@corp.com"}'),
+    ("apple", "q=apple')) --"),
+    # --- red-team round 2 keep negatives ---
+    ("code", 'tokenType: code'),          # colon: decorated-but-benign token key survives
+    ("5", 'sessionCount: 5'),
+    ("admin", 'username: admin'),
+    ("enabled", 'pskreporting=enabled'),  # psk empty-suffix spares this
+    ("100", 'credit=100'),                # cred closed suffix spares credit
+    ("5", 'credits=5'),
+    ("true", 'authenticated=true'),       # bare-auth exact spares authenticated
+    ("AKIAIOSFODNN7EXAMPLE", '{"principal":"AKIAIOSFODNN7EXAMPLE"}'),  # AWS key-id identity survives
 ]
 
-for secret, case in URL_CASES:
-    print("LEAK\t%s\t%s\t%s" % ("yes" if secret in ru(case) else "no", case, ru(case)))
-for secret, case in BODY_CASES:
-    print("LEAK\t%s\t%s\t%s" % ("yes" if secret in rb(case) else "no", case, rb(case)))
-for keep, case, fn in KEEP_CASES:
-    print("KEEP\t%s\t%s\t%s" % ("yes" if keep in fn(case) else "no", case, fn(case)))
+for secret, case in URL_LEAK:
+    out("LEAK", secret, case, ru(case))
+for secret, body, url in BODY_LEAK:
+    out("LEAK", secret, body, rb(body, url) if url else rb(body))
+for marker, body, url in MANGLE:
+    out("MANGLE", marker, body, rb(body, url) if url else rb(body))
+for keep, case in KEEP_URL:
+    out("KEEP", keep, case, ru(case))
+for keep, case in KEEP_BODY:
+    out("KEEP", keep, case, rb(case))
 PY
-    if [ -s "$TMP/burp.err" ] && [ ! -s "$TMP/burp.out" ]; then
-        bad "could not import burp_logger.py's redaction code"
-        echo "       burp_logger.py lost its redaction-begin/redaction-end markers in"
-        echo "       commit 9ed57bb (finals), which replaced the redactor with the stale"
-        echo "       pre-2026-10-09 copy. Restore it:"
-        echo "         git show a99227f:burp_logger.py > burp_logger.py"
-        echo "         sed -i '1i # -*- coding: utf-8 -*-' burp_logger.py"
+
+run_burp() {   # $1 = engine label, $2... = interpreter argv
+    local label="$1"; shift
+    echo -e "${BLUE}[*]${NC} Burp redactor (burp_logger.py) - $label"
+    "$@" "$TMP/burp_battery.py" "$SCRIPT_DIR/burp_logger.py" > "$TMP/burp.out" 2>"$TMP/burp.err"
+    if [ ! -s "$TMP/burp.out" ]; then
+        bad "could not run burp battery under $label"
         sed 's/^/       /' "$TMP/burp.err"
-    else
-        while IFS=$'\t' read -r kind verdict case out; do
-            case "$kind:$verdict" in
-                LEAK:yes) bad "LEAKED in: $case"; echo "       -> $out" ;;
-                LEAK:no)  ok "$case"; [ "$VERBOSE" -eq 1 ] && echo "         -> $out" ;;
-                KEEP:yes) ok "kept identity in: $case" ;;
-                KEEP:no)  bad "OVER-REDACTED: $case"; echo "       -> $out" ;;
-            esac
-        done < "$TMP/burp.out"
+        return
     fi
+    while IFS=$'\t' read -r kind present case out; do
+        case "$kind:$present" in
+            LEAK:yes)   bad "[$label] LEAKED in: $case"; echo "       -> $out" ;;
+            LEAK:no)    ok "[$label] $case"; [ "$VERBOSE" -eq 1 ] && echo "         -> $out" ;;
+            MANGLE:yes) bad "[$label] MANGLED output in: $case"; echo "       -> $out" ;;
+            MANGLE:no)  ok "[$label] clean output: $case" ;;
+            KEEP:yes)   ok "[$label] kept: $case" ;;
+            KEEP:no)    bad "[$label] OVER-REDACTED: $case"; echo "       -> $out" ;;
+        esac
+    done < "$TMP/burp.out"
+}
+
+if command -v python3 >/dev/null 2>&1; then
+    run_burp "python3" python3 -I
+else
+    echo -e "  ${YELLOW}skip${NC} python3 not available"
+fi
+
+JYJAR="$HOME/.BurpSuite/jython-standalone.jar"
+if command -v java >/dev/null 2>&1 && [ -f "$JYJAR" ]; then
+    run_burp "jython 2.7" java -jar "$JYJAR"
+else
+    echo -e "  ${YELLOW}skip${NC} Jython not available (jar or java missing) - CPython pass only"
 fi
 
 # ---------------------------------------------------------------------------

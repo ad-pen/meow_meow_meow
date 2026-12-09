@@ -103,6 +103,7 @@ fi
 # ---------------------------------------------------------------------------
 APT_FAILED=()      # apt packages that failed; callers report this at the end
 APT_STALE=()       # installed, but an available upgrade could not be fetched
+APT_UNAVAILABLE=() # subset of APT_FAILED: no install candidate in the configured repos
 UNPINNED=()        # artifacts fetched without a version pin (see PINS below)
 HASH_MISMATCH=()   # artifacts whose sha256 did not match the manifest
 
@@ -232,11 +233,63 @@ _apt_retry_once() {
 # apt-get install --only-upgrade on an already-current package is a success no-op,
 # so a mixed upgrade batch does not fail just because most packages are current -
 # it only fails on a fetch fault, which is exactly when the fallback earns its keep.
+# DROP WHAT THE REPOS CANNOT SUPPLY BEFORE THE BATCH, NOT AFTER IT FAILS.
+# One name with no install candidate - renamed upstream, dropped from rolling,
+# a typo - fails the WHOLE batch transaction, and that sends every package in it
+# down the slow one-by-one fallback below: the solver and dpkg triggers run per
+# package again, on EVERY run, until someone edits the list. A missing name is a
+# deterministic fault, so detect it up front and keep the batch fast.
+#
+# One `apt-cache policy` call covers the whole list (read-only, no lock, no
+# root). A name counts as unavailable when it has no block or "Candidate: (none)".
+# That second case is ALSO what a purely virtual package looks like, and apt-get
+# will happily install one whose name has a single provider - so a flagged name is
+# confirmed with a dry-run `apt-get -s install` before it is dropped. Only flagged
+# names pay for that, which on a healthy list is none of them.
+# Prints "ok <pkg>" or "na <pkg>" per name. It runs in a subshell (the caller
+# reads it through process substitution), so it must NOT touch APT_FAILED itself -
+# the caller's read loop, which runs in the main shell, does the bookkeeping.
+_apt_filter_available() {
+    local pkg cand
+    declare -A _cand=()
+    while read -r pkg cand; do
+        [ -n "$pkg" ] && _cand[$pkg]=$cand
+    done < <(apt-cache policy "$@" 2>/dev/null | awk '
+        /^[^ \t].*:$/ { p = substr($0, 1, length($0) - 1); sub(/:[a-z0-9]+$/, "", p); next }
+        /^[ \t]+Candidate:/ { print p, $2 }')
+    for pkg in "$@"; do
+        cand=${_cand[$pkg]:-}
+        if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then
+            echo "ok $pkg"
+        elif apt-get -s -qq install "$pkg" &>/dev/null; then
+            echo "ok $pkg"   # virtual package with a provider - apt resolves it
+        else
+            echo "na $pkg"
+        fi
+    done
+}
+
 apt_install() {
-    local pkg present=() missing=()
+    local pkg st present=() missing=() avail=()
     for pkg in "$@"; do
         if dpkg -s "$pkg" &>/dev/null; then present+=("$pkg"); else missing+=("$pkg"); fi
     done
+
+    # Only names that are NOT installed need the availability check: a present
+    # package goes down the --only-upgrade branch, where an absent candidate is a
+    # success no-op anyway. The read loop runs in THIS shell, so the appends stick.
+    if [ ${#missing[@]} -gt 0 ]; then
+        while read -r st pkg; do
+            if [ "$st" = ok ]; then
+                avail+=("$pkg")
+            else
+                print_warning "$pkg has NO install candidate in the configured repos - skipped (renamed or dropped upstream?)"
+                APT_FAILED+=("$pkg")
+                APT_UNAVAILABLE+=("$pkg")
+            fi
+        done < <(_apt_filter_available "${missing[@]}")
+        missing=("${avail[@]}")
+    fi
 
     # --- fresh installs: one transaction, per-package fallback on failure -------
     if [ ${#missing[@]} -gt 0 ]; then
@@ -629,6 +682,22 @@ fetch_pinned() {
 # the commit, so two boxes can at least be COMPARED even when not pinned.
 clone_pinned() {
     local name=$1 url=$2 dir=$3 tag=${4:-} commit
+    # A clone the background prefetch made (see prefetch_clone) is a FRESH clone,
+    # not a re-run: it carries a marker, and gets exactly the reporting and
+    # record_pin a clone made here would. Without this, a prefetched clone would
+    # fall into the plain skip below and be missing from pins.lock.
+    if [ -f "$dir/.git/cptc-prefetched" ]; then
+        rm -f "$dir/.git/cptc-prefetched"
+        if [ -n "$tag" ]; then
+            print_success "$name cloned at $tag (background prefetch)"
+        else
+            print_warning "$name cloned at HEAD (UNPINNED, background prefetch)"
+            UNPINNED+=("$name")
+        fi
+        commit=$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo "-")
+        record_pin "$name" "${tag:-HEAD}" "$commit" "$dir"
+        return 0
+    fi
     if [ -d "$dir" ]; then
         print_success "$name already present (skip)"
         return 0
@@ -668,11 +737,15 @@ go_install() {
     # operator actually ran. The point of go_install is to get the current
     # upstream binary; the fact that an older one exists under /usr/bin is not a
     # reason to skip, it is the reason to bother.
-    if [ -x "${GOPATH:-$HOME/go}/bin/$bin" ]; then
+    local marker="${GOPATH:-$HOME/go}/bin/.cptc-prefetched-$bin"
+    if [ -x "${GOPATH:-$HOME/go}/bin/$bin" ] && [ ! -f "$marker" ]; then
         print_success "$bin already installed in GOPATH (skip)"
         return 0
     fi
-    if go install "${mod}@${ver}" 2>/dev/null; then
+    # Built by the background prefetch (prefetch_go): report and record it as a
+    # fresh install, exactly as if `go install` had just run here.
+    if [ -x "${GOPATH:-$HOME/go}/bin/$bin" ] || go install "${mod}@${ver}" 2>/dev/null; then
+        rm -f "$marker"
         # go honours the ambient umask, so at umask 0007 these came out
         # -rwxrwx--- inside a drwxrwx--- directory. It works for the owner, but
         # the mode of the build should not depend on who launched it, and a
@@ -685,6 +758,120 @@ go_install() {
     else
         print_warning "$bin install failed"
     fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# BACKGROUND PREFETCH  - downloads overlap the apt phase instead of following it
+# ---------------------------------------------------------------------------
+# all.sh used to be strictly serial: ~25 pinned downloads, ~17 git clones and four
+# `go install` builds all waited for the apt batch to finish, although none of
+# them touches the dpkg lock. They now run in background jobs WHILE apt works.
+#
+# THE DESIGN RULE: a prefetch only ever puts a finished, verified artifact at the
+# exact path the serial code will look at - it never records, reports or
+# post-processes anything. The serial calls (fetch_pinned / clone_pinned /
+# go_install) run UNCHANGED afterwards and take their "already there" path, so
+# pins.lock, UNPINNED, HASH_MISMATCH and every message come out exactly as in a
+# serial build. Consequences, all deliberate:
+#   * A prefetch that fails, or is missing from a list, costs nothing but time:
+#     the serial call downloads it as it always did, and reports any failure.
+#   * Files land via temp file + hash check + rename, so the serial path can never
+#     see a half-written file. A hash MISMATCH is discarded, not kept: the serial
+#     download then reproduces it and reports it through the normal path.
+#   * Clones land via temp dir + rename, with a marker clone_pinned consumes.
+#   * Never `sudo`: anything destined for a root-owned path is left to the serial
+#     path (kerbrute, windapsearch, kali-wordlists).
+#   * The consumer MUST prefetch_wait its job first. Until then a clone dir may
+#     not exist yet, and the serial path would simply download it again.
+# Job output goes to a private log and is replayed into the build log at wait
+# time, so all_install.log still holds everything, un-interleaved.
+declare -A PREFETCH_PID=()
+PREFETCH_LOGDIR=""
+
+prefetch_file() {   # <pin-name> <dest>
+    local name=$1 dest=$2 url=${PIN_URL[$1]:-} want=${PIN_SHA[$1]:-TBD} tmp got
+    [ -n "$url" ] || { echo "[prefetch] $name: no manifest entry (serial path will report it)"; return 1; }
+    [ -s "$dest" ] && return 0
+    mkdir -p "$(dirname "$dest")" || return 1
+    tmp="$dest.prefetch.$BASHPID"
+    if ! curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 "$url" -o "$tmp"; then
+        echo "[prefetch] $name: download failed - the serial step will retry it"
+        rm -f "$tmp"; return 1
+    fi
+    got=$(sha256sum "$tmp" 2>/dev/null | cut -d' ' -f1)
+    if [ "$want" != "TBD" ] && [ "$got" != "$want" ]; then
+        echo "[prefetch] $name: sha256 mismatch - discarded; the serial step re-fetches and reports it"
+        rm -f "$tmp"; return 1
+    fi
+    chmod 0644 "$tmp" && mv -f "$tmp" "$dest" && echo "[prefetch] $name: ok"
+}
+
+prefetch_clone() {  # <name> <url> <dir> [tag]   - same arguments as clone_pinned
+    local name=$1 url=$2 dir=$3 tag=${4:-} tmp
+    [ -e "$dir" ] && return 0
+    mkdir -p "$(dirname "$dir")" || return 1
+    tmp="$dir.prefetch.$BASHPID"
+    rm -rf "$tmp"
+    if git -c advice.detachedHead=false clone -q --depth 1 ${tag:+--branch "$tag"} "$url" "$tmp" \
+       && touch "$tmp/.git/cptc-prefetched" && mv -T "$tmp" "$dir"; then
+        echo "[prefetch] $name: cloned"
+    else
+        echo "[prefetch] $name: clone failed - the serial step will retry it"
+        rm -rf "$tmp"; return 1
+    fi
+}
+
+prefetch_go() {     # <binary> <module> [version]   - same arguments as go_install
+    local bin=$1 mod=$2 ver=${3:-latest} gobin="${GOPATH:-$HOME/go}/bin"
+    [ -x "$gobin/$bin" ] && return 0
+    if go install "${mod}@${ver}" 2>&1 | tail -n 3; [ -x "$gobin/$bin" ]; then
+        touch "$gobin/.cptc-prefetched-$bin"
+        echo "[prefetch] $bin: built"
+    else
+        echo "[prefetch] $bin: build failed - the serial step will retry it"
+        return 1
+    fi
+}
+
+# prefetch_start <label> <function> - run <function> as a background job. Idempotent
+# per label, so a section can start its job early AND again where it is consumed.
+# A label runs at most ONCE per build: after prefetch_wait it is marked "done",
+# and starting it again is a no-op rather than a second download.
+prefetch_start() {
+    local label=$1 fn=$2
+    [ -n "${PREFETCH_PID[$label]:-}" ] && return 0
+    [ -n "$PREFETCH_LOGDIR" ] || PREFETCH_LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/cptc-prefetch.XXXXXX") || return 1
+    # GIT_TERMINAL_PROMPT=0 / stdin from /dev/null: a repo that has gone private
+    # or been deleted makes GitHub ask for a username. In the foreground that is a
+    # visible hang; in a background job it would be an invisible one.
+    ( export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true; "$fn" ) \
+        </dev/null >"$PREFETCH_LOGDIR/$label.log" 2>&1 &
+    PREFETCH_PID[$label]=$!
+    print_status "Background prefetch '$label' started (downloads overlap the apt phase)"
+}
+
+# prefetch_wait <label> - block until the job is done, then replay its log here.
+prefetch_wait() {
+    local label=$1 pid=${PREFETCH_PID[$1]:-}
+    [ -n "$pid" ] && [ "$pid" != done ] || return 0
+    if kill -0 "$pid" 2>/dev/null; then
+        print_status "Waiting for background prefetch '$label' to finish..."
+    fi
+    wait "$pid" 2>/dev/null
+    PREFETCH_PID[$label]=done
+    if [ -s "$PREFETCH_LOGDIR/$label.log" ]; then
+        print_status "Background prefetch '$label' log:"
+        sed 's/^/    /' "$PREFETCH_LOGDIR/$label.log"
+    fi
+    rm -f "$PREFETCH_LOGDIR/$label.log"
+}
+
+# Call before the script ends, so no job outlives the build or loses its log.
+prefetch_wait_all() {
+    local label
+    for label in "${!PREFETCH_PID[@]}"; do prefetch_wait "$label"; done
+    [ -n "$PREFETCH_LOGDIR" ] && rmdir "$PREFETCH_LOGDIR" 2>/dev/null
     return 0
 }
 
