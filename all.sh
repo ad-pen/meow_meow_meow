@@ -498,8 +498,15 @@ echo ""
 # golang is installed on its own first (it used to sit in the batch below) so the
 # four `go install` builds can compile WHILE the batch downloads and unpacks.
 # Same package, same apt_install, just a few minutes earlier.
-print_status "Installing golang ahead of the batch (so Go tools build in parallel)..."
-apt_install golang
+# build-essential COMES WITH IT. `go install` uses cgo for the net/os-user
+# packages, so it needs the libc headers too, not just gcc. Tested on a minimal
+# kali-rolling: gcc was present but libc6-dev was not, and all four builds died on
+#     fatal error: pthread.h: No such file or directory
+# The serial path never hit this because the toolchain block (build-essential)
+# ran before it; the prefetch now runs BEFORE that block, so it brings its own.
+# No new package: the toolchain block below installs build-essential anyway.
+print_status "Installing golang + build-essential ahead of the batch (so Go tools build in parallel)..."
+apt_install golang build-essential
 prefetch_start rest _prefetch_rest
 if command -v go &>/dev/null; then
     prefetch_start go _prefetch_go
