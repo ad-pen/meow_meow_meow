@@ -272,10 +272,29 @@ if ($SkipDefender) {
     } catch {
         Write-Warn "Could not disable the firewall: $($_.Exception.Message)"
     }
+
+    # DEFENDER EXCLUSION FOR THE DOWNLOAD PATH. When Tamper Protection is on, the
+    # Set-MpPreference above returns success but leaves real-time monitoring ENABLED
+    # (proven by the Get-MpComputerStatus read-back), so Snaffler.exe is quarantined
+    # the instant Invoke-WebRequest writes it and Get-FileHash then reads back
+    # nothing. An exclusion PATH is not one of the settings Tamper Protection locks,
+    # so it still takes even when RTM cannot be turned off - and it is what keeps the
+    # download alive on a tamper-protected box. The path is the Desktop, which is
+    # exactly where Get-Pinned writes Snaffler.exe further down.
+    $dlDir = [Environment]::GetFolderPath('Desktop')
+    try {
+        Add-MpPreference -ExclusionPath $dlDir -ErrorAction Stop
+        Write-Ok "Defender exclusion added for $dlDir (holds even under Tamper Protection)"
+    } catch {
+        Write-Warn "Could not add a Defender exclusion for ${dlDir}: $($_.Exception.Message)"
+        Write-Warn "  If RTM is still on, Snaffler.exe will be quarantined on download."
+    }
+
     Write-Warn "To restore:  Set-MpPreference -DisableRealtimeMonitoring `$false"
     Write-Warn "             Set-MpPreference -SubmitSamplesConsent AlwaysPrompt -MAPSReporting Advanced"
     Write-Warn "             Set-MpPreference -DisableBlockAtFirstSeen `$false"
     Write-Warn "             Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True"
+    Write-Warn "             Remove-MpPreference -ExclusionPath '$dlDir'"
     Write-Warn "  Pre-change values are in $stateFile - that file is the record for the"
     Write-Warn "  Artifact & Configuration Changes sheet."
 }
@@ -304,20 +323,32 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' +
 
 # burp-suite-free-edition is Burp COMMUNITY. Burp Pro is banned by the rules;
 # do not swap this for the pro package.
-$ChocoPkgs = @('openssh','burp-suite-free-edition','git','flameshot','greenshot')
+#
+# 'putty' MUST be here. The PuTTY scrollback registry value is written further
+# down unconditionally, so leaving putty out of this list meant the script set a
+# scrollback limit for a program that was never installed and then reported that
+# as success - a check passing on something that is not there.
+$ChocoPkgs = @('openssh','burp-suite-free-edition','git','flameshot','greenshot','putty')
 if (Get-Command choco -ErrorAction SilentlyContinue) {
     # One package at a time, so a single failure is reported and skipped instead
     # of taking the whole batch with it. Same reasoning as apt_install in lib.sh.
     $failed = @()
     foreach ($pkg in $ChocoPkgs) {
-        Write-Status "choco install $pkg"
-        choco install $pkg -y --no-progress | Out-Null
-        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 1641 -or $LASTEXITCODE -eq 3010) {
-            Write-Ok "$pkg installed"
-        } else {
-            Write-Warn "$pkg FAILED (choco exit $LASTEXITCODE)"
-            $failed += $pkg
+        # TWO ATTEMPTS. choco's community CDN intermittently 404s a package that is
+        # present and Approved, so one 404 is a transient fault, not a missing
+        # package. Without the retry a good package is marked FAILED and skipped for
+        # the whole run. Same two-attempt reasoning as Get-Pinned's download loop.
+        $okPkg = $false
+        foreach ($attempt in 1..2) {
+            if ($attempt -gt 1) { Write-Warn "retrying $pkg (attempt $attempt of 2)..." }
+            else { Write-Status "choco install $pkg" }
+            choco install $pkg -y --no-progress | Out-Null
+            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 1641 -or $LASTEXITCODE -eq 3010) {
+                Write-Ok "$pkg installed"; $okPkg = $true; break
+            }
+            Write-Warn "$pkg attempt $attempt failed (choco exit $LASTEXITCODE)"
         }
+        if (-not $okPkg) { $failed += $pkg }
     }
     # REFRESH PATH AGAIN, AFTER the loop. The refresh above runs before anything
     # is installed - it is there so 'choco' itself is callable right after a fresh
@@ -404,6 +435,7 @@ function Test-PE {
 
 Test-Item "Chocolatey"  { [bool](Get-Command choco -ErrorAction SilentlyContinue) }
 Test-Item "git"         { [bool](Get-Command git   -ErrorAction SilentlyContinue) }
+Test-Item "PuTTY"       { [bool](Get-Command putty -ErrorAction SilentlyContinue) }
 Test-Item "Burp Community" {
     [bool](Get-ChildItem 'C:\Program Files*\BurpSuiteCommunity*' -ErrorAction SilentlyContinue) -or
     [bool](Get-Command 'BurpSuiteCommunity' -ErrorAction SilentlyContinue)

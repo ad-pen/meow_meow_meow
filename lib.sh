@@ -859,6 +859,11 @@ prefetch_wait() {
         print_status "Waiting for background prefetch '$label' to finish..."
     fi
     wait "$pid" 2>/dev/null
+    # `wait` only works on children of THIS shell. Called from a subshell - e.g.
+    # `prefetch_wait go | grep ...`, which is exactly how the first container test
+    # got it wrong - it returns at once while the job is still running, and the
+    # serial consumer then races the job. Poll until the process is really gone.
+    while kill -0 "$pid" 2>/dev/null; do sleep 1; done
     PREFETCH_PID[$label]=done
     if [ -s "$PREFETCH_LOGDIR/$label.log" ]; then
         print_status "Background prefetch '$label' log:"

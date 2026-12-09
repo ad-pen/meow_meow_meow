@@ -71,6 +71,18 @@ function Write-Ok      { param($m) Write-Host "[+] $m" -ForegroundColor Green }
 function Write-Warn    { param($m) Write-Host "[!] $m" -ForegroundColor Yellow }
 function Write-Err     { param($m) Write-Host "[-] $m" -ForegroundColor Red }
 
+# sdkmanager.bat and avdmanager.bat are BATCH files, so when PowerShell runs them
+# it hands the command line to cmd.exe - and cmd.exe treats ';' as an ARGUMENT
+# SEPARATOR. A package id like 'system-images;android-33;google_apis;x86_64' is
+# shredded into four arguments before the tool ever sees it. sdkmanager then has
+# nothing to install, exits 0, and a later presence check reports the image
+# "installed" while nothing landed on disk - which is also why both AVDs failed to
+# build (no image, and the -k name was split the same way). Wrapping any argument
+# that contains ';' in literal double quotes makes cmd keep it as a single token;
+# the tool strips the quotes. Works on Windows PowerShell 5.1 and PowerShell 7.
+# Pass the RESULT straight as one argument, e.g.  --install (Format-SdkArg $pkg).
+function Format-SdkArg { param([string]$a) if ($a -match ';') { '"' + $a + '"' } else { $a } }
+
 $script:Pass = 0
 $script:Fail = 0
 
@@ -251,14 +263,22 @@ if (Get-Command choco -ErrorAction SilentlyContinue) {
     # of taking the whole batch with it. Same reasoning as apt_install in lib.sh.
     $failed = @()
     foreach ($pkg in $ChocoPkgs) {
-        Write-Status "choco install $pkg"
-        choco install $pkg -y --no-progress | Out-Null
-        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 1641 -or $LASTEXITCODE -eq 3010) {
-            Write-Ok "$pkg installed"
-        } else {
-            Write-Warn "$pkg FAILED (choco exit $LASTEXITCODE)"
-            $failed += $pkg
+        # TWO ATTEMPTS. choco's community CDN intermittently 404s a package that is
+        # present and Approved - seen on jadx, confirmed Approved at 1.5.7 with its
+        # GitHub asset serving on request - so a single 404 is a transient fault,
+        # not a missing package. Without the retry a good package is marked FAILED
+        # and skipped. Same two-attempt reasoning as Get-Verified's download loop.
+        $okPkg = $false
+        foreach ($attempt in 1..2) {
+            if ($attempt -gt 1) { Write-Warn "retrying $pkg (attempt $attempt of 2)..." }
+            else { Write-Status "choco install $pkg" }
+            choco install $pkg -y --no-progress | Out-Null
+            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 1641 -or $LASTEXITCODE -eq 3010) {
+                Write-Ok "$pkg installed"; $okPkg = $true; break
+            }
+            Write-Warn "$pkg attempt $attempt failed (choco exit $LASTEXITCODE)"
         }
+        if (-not $okPkg) { $failed += $pkg }
     }
     # REFRESH PATH AGAIN, AFTER the loop. The refresh above runs before anything
     # is installed - it is there so 'choco' itself is callable right after a fresh
@@ -428,13 +448,18 @@ if (-not (Test-Path $sdkmanager)) {
     $sdkFailed = @()
     foreach ($pkg in $SdkPkgs) {
         Write-Status "sdkmanager: $pkg"
-        & $sdkmanager --sdk_root="$SdkRoot" --install $pkg 2>&1 | Out-Null
+        # Format-SdkArg double-quotes the ';'-laden package id so cmd.exe does not
+        # split it (see the helper's note at the top). An exit code of 0 is NOT
+        # trusted on its own here: a shredded argument also exits 0 having done
+        # nothing, so the real proof is the presence check in the VERIFICATION pass.
+        & $sdkmanager --sdk_root="$SdkRoot" --install (Format-SdkArg $pkg) 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) { Write-Ok "$pkg installed" }
         else { Write-Warn "$pkg FAILED (sdkmanager exit $LASTEXITCODE)"; $sdkFailed += $pkg }
     }
     if ($sdkFailed.Count -gt 0) {
         Write-Warn "SDK packages that failed: $($sdkFailed -join ', ')"
-        Write-Warn "  Retry: & '$sdkmanager' --sdk_root='$SdkRoot' --install '<package>'"
+        Write-Warn "  Retry (keep the package id DOUBLE-QUOTED so cmd does not split it):"
+        Write-Warn "    & '$sdkmanager' --sdk_root='$SdkRoot' --install '`"<package>`"'"
     }
 
     # --- the two AVDs ---------------------------------------------------
@@ -455,7 +480,10 @@ if (-not (Test-Path $sdkmanager)) {
             continue
         }
         Write-Status "Creating AVD $($avd.Name)..."
-        'no' | & $avdmanager create avd -n $avd.Name -k $avd.Image -d pixel_6 --force 2>&1 | Out-Null
+        # -k carries the same ';'-laden image id, so it is double-quoted the same way
+        # the sdkmanager --install above is; an unquoted -k name would be split by
+        # cmd.exe and the create would fail even when the image is present on disk.
+        'no' | & $avdmanager create avd -n $avd.Name -k (Format-SdkArg $avd.Image) -d pixel_6 --force 2>&1 | Out-Null
         # CONFIRMED BY RE-LISTING, not by the exit code. If avdmanager cannot be
         # launched at all, PowerShell throws and $LASTEXITCODE keeps whatever
         # the PREVIOUS command left in it - frequently 0 - so an exit-code test
@@ -466,7 +494,8 @@ if (-not (Test-Path $sdkmanager)) {
             Write-Ok "AVD $($avd.Name) created"
         } else {
             Write-Warn "AVD $($avd.Name) FAILED - it is not in 'avdmanager list avd'"
-            Write-Warn "  Retry by hand: & '$avdmanager' create avd -n $($avd.Name) -k '$($avd.Image)' -d pixel_6"
+            Write-Warn "  Retry by hand (keep the image id DOUBLE-QUOTED so cmd does not split it):"
+            Write-Warn "    & '$avdmanager' create avd -n $($avd.Name) -k '`"$($avd.Image)`"' -d pixel_6"
         }
     }
 
