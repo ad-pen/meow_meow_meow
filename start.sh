@@ -359,8 +359,14 @@ else
     print_warning "Failed to configure SSH (non-critical)"
 fi
 
-print_status "Checking for desktop environment..."
-if ! dpkg -l | grep -q kali-desktop-xfce; then
+print_status "Checking for desktop environment and xRDP..."
+# GATE ON xRDP, not on the desktop meta-package. A stock Kali image already ships
+# kali-desktop-xfce, so testing that alone tripped the guard, skipped the whole
+# branch - xorg and xrdp were never installed and the service was never enabled -
+# and then printed "already installed". xRDP is the actual deliverable (it is the
+# remote GUI the operator reaches Burp through on a VDI box), so that is what the
+# guard must test.
+if ! dpkg -l | grep -qE '^ii[[:space:]]+xrdp[[:space:]]'; then
     print_status "Installing XFCE desktop and xRDP (this may take a while)..."
     # Retried for the same reason as the loop above, and it matters more than
     # "non-critical" suggests: no desktop means no xRDP, and xRDP is how the
@@ -376,7 +382,17 @@ if ! dpkg -l | grep -q kali-desktop-xfce; then
         print_warning "  No xRDP means no remote GUI - that is where Burp gets used."
     fi
 else
-    print_success "Desktop environment already installed"
+    # xRDP is installed - but installed is not the same as reachable. The package
+    # can be present with its service disabled, which is exactly the gap the old
+    # "already installed" message hid. Enable/start it idempotently and prove it.
+    sudo systemctl enable xrdp --now 2>/dev/null
+    sudo systemctl start xrdp 2>/dev/null
+    if [ "$(sudo systemctl is-active xrdp 2>/dev/null)" = "active" ]; then
+        print_success "xRDP already installed and its service is active"
+    else
+        print_warning "xRDP is installed but its service is NOT active"
+        print_warning "  No active xRDP means no remote GUI - check: systemctl status xrdp"
+    fi
 fi
 
 print_status "Configuring engagement command logging (zsh + bash)..."

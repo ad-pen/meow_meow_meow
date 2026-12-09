@@ -340,11 +340,37 @@ pip_ensure() {
     local mod=$1; shift
     if python3 -c "import $mod" &>/dev/null; then
         print_success "python: $mod already present (skip)"
-    elif pip install "$@" --break-system-packages; then
+        return
+    fi
+    # Invoke pip as a MODULE (python3 -m pip), never the bare `pip` wrapper, and
+    # pin pip to the version already installed for the duration of the install.
+    # WHY BOTH: some of these packages declare pip ITSELF as a runtime dependency
+    # (pacu -> chalice is the one that bit us). A plain `pip install` then upgrades
+    # pip into ~/.local, where it SHADOWS the distro pip and breaks the `pip`
+    # console-script with "ImportError: cannot import name 'cli'". From that line
+    # on every bare-`pip` call in the run dies - which is how principalmapper,
+    # roadrecon and jwt_tool's deps all failed off a single pacu install.
+    #   * `python3 -m pip` runs pip's own module entry point, so it works even if
+    #     the `pip` wrapper is already broken - it cannot be shadowed the same way.
+    #   * the pip==<installed> constraint satisfies chalice's "pip" dependency with
+    #     the pip that is already here, so nothing is upgraded and nothing lands in
+    #     ~/.local to shadow the distro copy. The break is prevented, not just
+    #     survived. If a package genuinely needs a newer pip the resolver now fails
+    #     LOUDLY here instead of silently corrupting pip for everything after it.
+    local pv cons; cons=""
+    pv=$(python3 -m pip --version 2>/dev/null | awk '{print $2}')
+    local args=(install "$@" --break-system-packages)
+    if [ -n "$pv" ]; then
+        cons=$(mktemp)
+        printf 'pip==%s\n' "$pv" > "$cons"
+        args+=(-c "$cons")
+    fi
+    if python3 -m pip "${args[@]}"; then
         print_success "python: $mod installed"
     else
         print_warning "python: $mod FAILED to install"
     fi
+    [ -n "$cons" ] && rm -f "$cons"
 }
 
 # ---------------------------------------------------------------------------
@@ -516,15 +542,25 @@ PIN_URL[invoke_psh_tcp]="https://raw.githubusercontent.com/samratashok/nishang/d
 PIN_VER[invoke_psh_tcp]="d745bdb2 (2017-12-18)";    PIN_SHA[invoke_psh_tcp]="0f1e223eaf8b6d71f65960f8b9e14c98ba62e585334a6349bcd02216f4415868"
 
 # --- Microsoft live-download URLs: unversioned BY DESIGN at the vendor end ----
-# download.sysinternals.com always serves "current". There is no version in the
-# URL and no archive of older ones, so a recorded sha256 here means "this is what
-# Microsoft served on the day we built", which is still worth having for the
-# box-to-box diff even though it cannot be a pin.
+# download.sysinternals.com always serves "current": no version in the URL and no
+# archive of older builds. A FIXED sha256 here therefore CANNOT be a pin - Microsoft
+# rebuilds the zip in place (last seen 2026-11-05: PSTools.zip -> 740ac6fb..., now
+# 5150080 bytes), and a hardcoded hash makes fetch_pinned fire a SHA256 MISMATCH on
+# a perfectly genuine file - the single most alarming thing this script can say,
+# and it blocks PsExec from being unpacked because fetch returns 1.
+#
+# So PIN_SHA is deliberately "TBD" for these two. TBD is not "we forgot" - it is the
+# only honest state for an unversioned moving target. fetch_pinned/verify_on_disk
+# treat TBD as UNPINNED (a warning, never a mismatch) and STILL call record_pin, so
+# the hash that actually landed is written to pins.lock for the box-to-box diff -
+# which is the only thing a recorded hash was ever wanted for here. Do NOT paste a
+# hash back in: it will drift and alarm. (pins.sh --write skips moving targets for
+# the same reason, so a rehearsal --write will not silently re-pin these.)
 PIN_URL[pstools]="https://download.sysinternals.com/files/PSTools.zip"
-PIN_VER[pstools]="current";          PIN_SHA[pstools]="2b10b3d9dae0403b06d90b13bfb53e723a8b14a788f78cdfd43a445d8991415e"
+PIN_VER[pstools]="current";          PIN_SHA[pstools]="TBD"
 
 PIN_URL[accesschk]="https://download.sysinternals.com/files/AccessChk.zip"
-PIN_VER[accesschk]="current";        PIN_SHA[accesschk]="8ef5e3cf235bcf4ecdcf8b4da1c0016a75f104b8591a65cc083ae3a82d496e07"
+PIN_VER[accesschk]="current";        PIN_SHA[accesschk]="TBD"
 
 # --- the two SharpHounds. READ THIS BEFORE TOUCHING EITHER. ------------------
 # SharpHound 1.x emits LEGACY BloodHound format. SharpHound 2.x emits CE format.

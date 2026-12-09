@@ -876,7 +876,11 @@ if [ -d "$USER_HOME/dropzone/jwt_tool" ]; then
     # requirements.txt is the source of truth for deps; if upstream ever moves it,
     # fall back to the ones the README names. requests is already in from start.sh.
     if [ -f "$USER_HOME/dropzone/jwt_tool/requirements.txt" ]; then
-        if pip install -r "$USER_HOME/dropzone/jwt_tool/requirements.txt" --break-system-packages; then
+        # python3 -m pip, not bare `pip`: by this point an earlier install (pacu)
+        # may have shadowed the distro pip, and the module entry point runs even
+        # when the `pip` wrapper is broken. See pip_ensure in lib.sh for the full
+        # story on why bare `pip` is banned here.
+        if python3 -m pip install -r "$USER_HOME/dropzone/jwt_tool/requirements.txt" --break-system-packages; then
             print_success "jwt_tool dependencies installed"
         else
             print_warning "jwt_tool dependencies failed - it may not run"
@@ -1749,7 +1753,15 @@ check_cmd  "a JVM >= 21 is installed" \
            "found"
 check_file "$BURP_DIR/VERSION" "Burp version record ($(cat "$BURP_DIR/VERSION" 2>/dev/null || echo 'unknown'))"
 check_tool "java"       "java -version"         "version"
-check_cmd  "jwt_tool"   "python3 $USER_HOME/dropzone/jwt_tool/jwt_tool.py --help" "jwt|usage"
+# jwt_tool.py --help can return BEFORE its dependencies are imported (the optional
+# ones sit behind try/except), so a --help check passes even when the requirements
+# install silently failed - which is exactly what happened whenever an earlier
+# bare-pip call had broken pip. --help still proves the script is present and
+# parseable; the second line proves the deps actually import: Cryptodome
+# (pycryptodomex) is jwt_tool's signing/verifying engine and termcolor is the dep
+# most likely to have been the missing one. Empty pattern = pass on exit 0.
+check_cmd  "jwt_tool (script present)" "python3 $USER_HOME/dropzone/jwt_tool/jwt_tool.py --help" "jwt|usage"
+check_cmd  "jwt_tool (deps import)"    "python3 -c 'import Cryptodome, termcolor'" ""
 check_tool "arjun"      "arjun --help"          "arjun|usage"
 check_tool "phpggc"     "phpggc -l"             "gadget|chain|[0-9]"
 # A fat jar is only proven by running it: 'java -jar <jar>' with no arguments
@@ -1832,6 +1844,11 @@ check_file    "/usr/share/seclists" "SecLists"
 
 print_status "Checking cloud tooling..."
 check_tool "aws"        "aws --version"         "aws-cli"
+# principalmapper had NO check, so when its install failed (it is the line right
+# after pacu, the install that used to break pip) the summary never said a word.
+# Verify the module imports - pmapper is the IAM-privesc-path tool pacu cannot
+# replace, so a silent miss here is a real capability gap, not cosmetic.
+check_pymod principalmapper "principalmapper (pmapper - IAM privesc paths)"
 check_tool "az"         "az version"            "azure-cli|[0-9]+\\.[0-9]"
 check_tool "azurehound" "azurehound --version"  "azurehound|v?[0-9]+\\.[0-9]"
 check_tool "roadrecon"  "roadrecon --help"      "roadrecon|usage"
