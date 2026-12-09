@@ -333,6 +333,103 @@ else
     exit 1
 fi
 
+# ---------------------------------------------------------------------------
+# BACKGROUND PREFETCH JOBS  - see "BACKGROUND PREFETCH" in lib.sh for the rules
+# ---------------------------------------------------------------------------
+# Each list MIRRORS serial calls further down, with the same guards. Drift is
+# safe by construction - a missing entry just downloads serially, an extra one
+# is wasted bandwidth - but keep them in step when you add or move a tool.
+# SharpEfsPotato is deliberately ABSENT: its caller only BUILDS it when the clone
+# dir does not exist yet, so a prefetched clone would skip the mono build.
+WINDIR="$USER_HOME/dropzone/windows"    # same value the AD section sets
+
+# go_install and prefetch_go both read this, so the two cannot drift.
+GO_TOOLS=(
+    "httprobe    github.com/tomnomnom/httprobe"
+    "waybackurls github.com/tomnomnom/waybackurls"
+    "subfinder   github.com/projectdiscovery/subfinder/v2/cmd/subfinder"
+    "httpx       github.com/projectdiscovery/httpx/cmd/httpx"
+)
+
+_prefetch_rest() {    # consumed from "Creating privesc tools directory" onwards
+    local dz="$USER_HOME/dropzone"
+    prefetch_file linpeas          "$dz/privesc/linpeas.sh"
+    prefetch_file winpeas          "$dz/privesc/winpeas.exe"
+    prefetch_file privesc_ps1      "$dz/privesc/privesc.ps1"
+    prefetch_file privesccheck     "$dz/privesc/PrivescCheck.ps1"
+    prefetch_file pspy64           "$dz/pspy64"
+    prefetch_file username_anarchy "$dz/username-anarchy"
+    [ -f /usr/local/bin/upshell ]     || prefetch_file upshell    "$dz/upshell"
+    command -v chisel     &>/dev/null || prefetch_file chisel     "$dz/chisel.gz"
+    command -v azurehound &>/dev/null || prefetch_file azurehound "$dz/azurehound.zip"
+    prefetch_file ysoserial        "$dz/ysoserial-all.jar"
+    prefetch_clone jwt_tool  https://github.com/ticarpi/jwt_tool.git "$dz/jwt_tool"
+    prefetch_clone opcattack https://github.com/bvcyber/opcattack    "$dz/opcattack"
+    command -v modbuster  &>/dev/null || \
+        prefetch_clone modbuster https://github.com/TacticalGator/modbuster "$dz/modbuster"
+}
+
+_prefetch_go() {      # needs golang, which is installed just before this starts
+    export GOPATH="$USER_HOME/go"
+    local t
+    # word-splitting of $t is intended: "<binary> <module>"
+    for t in "${GO_TOOLS[@]}"; do prefetch_go $t; done
+}
+
+_prefetch_nuclei() {  # --mobile only
+    prefetch_clone nuclei-templates https://github.com/projectdiscovery/nuclei-templates.git \
+        "$USER_HOME/dropzone/nuclei-templates"
+}
+
+_prefetch_studio() {  # --mobile only; 1.5 GB, so it gets a job of its own
+    [ -d /opt/android-studio ] || prefetch_file android_studio "$USER_HOME/dropzone/android-studio.tar.gz"
+}
+
+_prefetch_ad() {      # consumed from "Cloning Ghostpack compiled binaries" onwards
+    local dz="$USER_HOME/dropzone" w="$WINDIR"
+    prefetch_clone Ghostpack-CompiledBinaries https://github.com/r3motecontrol/Ghostpack-CompiledBinaries \
+        "$dz/Ghostpack-CompiledBinaries"
+    prefetch_clone PKINITtools        https://github.com/dirkjanm/PKINITtools           "$dz/PKINITtools"
+    prefetch_clone bloodyAD           https://github.com/CravateRouge/bloodyAD.git      "$dz/bloodyAD"
+    prefetch_clone pywhisker          https://github.com/ShutdownRepo/pywhisker         "$dz/pywhisker"
+    prefetch_clone targetedKerberoast https://github.com/ShutdownRepo/targetedKerberoast "$dz/targetedKerberoast"
+    prefetch_clone krbrelayx          https://github.com/dirkjanm/krbrelayx             "$dz/krbrelayx"
+    prefetch_clone gMSADumper         https://github.com/micahvandeusen/gMSADumper      "$dz/gMSADumper"
+    prefetch_clone KeyTabExtract      https://github.com/sosdave/KeyTabExtract          "$dz/KeyTabExtract"
+    prefetch_clone certighost         https://github.com/aniqfakhrul/CVE-2026-54121     "$dz/certighost"
+    prefetch_clone PowerUpSQL         https://github.com/NetSPI/PowerUpSQL              "$w/PowerUpSQL"
+    prefetch_clone cve_2023_29360     https://github.com/Nero22k/cve-2023-29360         "$w/cve-2023-29360-src"
+    prefetch_file printspoofer64 "$w/PrintSpoofer64.exe"
+    prefetch_file godpotato      "$w/GodPotato-NET4.exe"
+    prefetch_file juicypotato    "$w/JuicyPotato.exe"
+    prefetch_file semanagevolume "$w/SeManageVolumeExploit.exe"
+    prefetch_file lazagne        "$w/LaZagne.exe"
+    prefetch_file adpeas         "$w/adPEAS.ps1"
+    prefetch_file powerview_ps1  "$w/PowerView.ps1"
+    prefetch_file powermad       "$w/Powermad.ps1"
+    prefetch_file invoke_runascs "$w/Invoke-RunasCs.ps1"
+    prefetch_file sessiongopher  "$w/SessionGopher.ps1"
+    prefetch_file invoke_psh_tcp "$w/Invoke-PowerShellTcp.ps1"
+    prefetch_file mimikatz          "$w/mimikatz_trunk.zip"
+    prefetch_file accesschk         "$w/AccessChk.zip"
+    prefetch_file pstools           "$w/PSTools.zip"
+    prefetch_file sharphound_legacy "$w/legacy/sharphound-legacy.zip"
+    prefetch_file sharphound_ce     "$w/ce/sharphound-ce.zip"
+    command -v ligolo-proxy &>/dev/null || prefetch_file ligolo_proxy "$dz/ligolo-proxy.tar.gz"
+    prefetch_file ligolo_agent_win  "$w/ligolo-agent-windows.zip"
+    prefetch_file ligolo_agent_lin  "$dz/ligolo-agent-linux.tar.gz"
+}
+
+# SECLISTS IS INSTALLED IN THE BACKGROUND, AFTER THE LAST APT CALL.
+# It is the biggest single unpack in the build (~545 MB, tens of thousands of
+# small files) and nothing installed after it needs it - only the verification
+# pass looks at /usr/share/seclists. It cannot overlap the other apt calls
+# (one dpkg lock), so it starts after the LAST one - the AD section's mono step -
+# and runs while the AD section does its clones, pip builds and payload fetches.
+# The result is re-checked where it is waited on, and a failure falls back to a
+# normal foreground apt_install, so APT_FAILED still names it if it is lost.
+_bg_seclists() { apt_install seclists; }
+
 if [ "$WANT_REST" -eq 0 ]; then
     print_status "--ad-only: skipping base/web/cloud/OT/reporting, jumping to the AD section."
 fi
@@ -397,9 +494,27 @@ print_success "Command log: $USER_HOME/.zsh_history_readable    Burp log: $USER_
 print_status  "Now installing the rest of the toolset..."
 echo ""
 
+# --- start the background prefetch jobs BEFORE the long apt batch -----------
+# golang is installed on its own first (it used to sit in the batch below) so the
+# four `go install` builds can compile WHILE the batch downloads and unpacks.
+# Same package, same apt_install, just a few minutes earlier.
+print_status "Installing golang ahead of the batch (so Go tools build in parallel)..."
+apt_install golang
+prefetch_start rest _prefetch_rest
+if command -v go &>/dev/null; then
+    prefetch_start go _prefetch_go
+fi
+if [ "$WANT_MOBILE" -eq 1 ]; then
+    prefetch_start nuclei _prefetch_nuclei
+    prefetch_start studio _prefetch_studio
+fi
+[ "$WANT_AD" -eq 1 ] && prefetch_start ad _prefetch_ad
+
 print_status "Installing APT packages (batched; several minutes)..."
+# golang moved up (see above); seclists moved to a background install after the
+# last apt call (see _bg_seclists).
 apt_install \
-    apt-transport-https libssl-dev mc seclists curl golang gobuster nbtscan \
+    apt-transport-https libssl-dev mc curl gobuster nbtscan \
     onesixtyone oscanner smbclient smbmap smtp-user-enum snmp sslscan sipvicious \
     tnscmd10g whatweb hashcat feroxbuster dnsrecon redis-tools git \
     wget aircrack-ng set hydra docker.io docker-compose openjdk-11-jdk default-jdk john awscli \
@@ -545,6 +660,9 @@ fin_msg 'base Python runtime'
 # fin_msg 'neo4j'
 
 
+
+# Everything from here to the OT section consumes the 'rest' prefetch.
+prefetch_wait rest
 
 print_status "Creating privesc tools directory..."
 mkdir -p $USER_HOME/dropzone/privesc
@@ -723,6 +841,7 @@ fi
 # margin the biggest git operation in this script. clone_pinned only passes
 # --depth 1 when it is given a tag, and this call has none.
 if [ "$WANT_MOBILE" -eq 1 ]; then
+    prefetch_wait nuclei
     print_status "Cloning nuclei templates (--mobile; ~731 MB)..."
     cd $USER_HOME/dropzone
     if clone_pinned nuclei-templates https://github.com/projectdiscovery/nuclei-templates.git \
@@ -804,10 +923,10 @@ own_user "$USER_HOME/.zshrc" "$USER_HOME/.bashrc" 2>/dev/null
 
 # go_install lives in lib.sh. The module path no longer carries the @version -
 # it is the third argument, so these can be pinned without editing the path.
-go_install httprobe    github.com/tomnomnom/httprobe
-go_install waybackurls github.com/tomnomnom/waybackurls
-go_install subfinder   github.com/projectdiscovery/subfinder/v2/cmd/subfinder
-go_install httpx       github.com/projectdiscovery/httpx/cmd/httpx
+# The list itself is GO_TOOLS near the top, shared with the background prefetch
+# that has (usually) already built them while apt ran; go_install then records.
+prefetch_wait go
+for t in "${GO_TOOLS[@]}"; do go_install $t; done   # word-split on purpose
 
 # ---------------------------------------------------------------------------
 # OT / ICS
@@ -946,6 +1065,7 @@ if [ "$WANT_MOBILE" -eq 1 ]; then
     # this repo. Its EMULATOR needs nested virtualisation, which a VDI almost
     # certainly does not expose, so treat this as an APK/layout inspector rather
     # than assuming you can run an app on it.
+    prefetch_wait studio
     if [ -d /opt/android-studio ]; then
         print_success "Android Studio already installed at /opt/android-studio (skip)"
     else
@@ -1007,6 +1127,9 @@ if [ "$WANT_AD" -eq 1 ]; then
 # (which is exactly what typing ad.sh used to do).
 
 print_status "Installing AD / internal tooling..."
+# A full build started this job before the main apt batch, so this is a no-op
+# there. Under --ad-only it starts here and overlaps the AD apt list below.
+prefetch_start ad _prefetch_ad
 # DEDUPED against the main apt list above: enum4linux, docker.io, responder,
 # netexec and unzip used to appear in BOTH lists. apt_install is idempotent so the
 # second pass was only a dpkg query, but a package listed twice is a package that
@@ -1094,6 +1217,9 @@ fin_msg 'Database guidance'
 
 
 
+# Everything below in the AD section consumes the 'ad' prefetch.
+prefetch_wait ad
+
 print_status "Cloning Ghostpack compiled binaries..."
 if clone_pinned Ghostpack-CompiledBinaries \
         https://github.com/r3motecontrol/Ghostpack-CompiledBinaries \
@@ -1114,6 +1240,11 @@ if ! command -v mono &> /dev/null; then
     # unbuilt .exe still reported success.
     apt_install mono-complete mono-devel
 fi
+
+# ^ That was the LAST apt call in the build. seclists can now take the dpkg lock
+# in the background without blocking anything (see _bg_seclists near the top).
+# Only for the full build: --ad-only never installed seclists.
+[ "$WANT_REST" -eq 1 ] && prefetch_start seclists _bg_seclists
 
 if [ ! -d "$USER_HOME/dropzone/SharpEfsPotato" ]; then
     if clone_pinned SharpEfsPotato https://github.com/bugch3ck/SharpEfsPotato \
@@ -1555,6 +1686,21 @@ print_success "Tools are located at: ~/dropzone"
 print_success "Log file: $LOG_FILE"
 print_warning "Note: Logout/login required for docker group changes to take effect"
 
+# --- collect the background jobs before anything is verified ---------------
+# --no-ad never reached the AD section's start point, so start seclists here
+# (prefetch_start is a no-op if it is already running). Then wait for it, and if
+# it did not land - a background sudo that could not authenticate, a mirror
+# fault - install it in the FOREGROUND, which retries and fills APT_FAILED.
+if [ "$WANT_REST" -eq 1 ]; then
+    prefetch_start seclists _bg_seclists
+    prefetch_wait seclists
+    if ! dpkg -s seclists &>/dev/null; then
+        print_warning "background seclists install did not land - installing it in the foreground"
+        apt_install seclists
+    fi
+fi
+prefetch_wait_all
+
 echo ""
 print_status "Running comprehensive tools verification..."
 echo ""
@@ -1867,6 +2013,11 @@ if [ ${#APT_FAILED[@]} -gt 0 ]; then
     echo ""
     print_warning "APT packages that FAILED to install: ${APT_FAILED[*]}"
     print_warning "  Retry manually: sudo apt install ${APT_FAILED[*]}"
+fi
+# A retry will NOT fix these: the configured repos have no such package. The
+# name needs changing in all.sh (renamed or dropped upstream).
+if [ ${#APT_UNAVAILABLE[@]} -gt 0 ]; then
+    print_warning "  ...of which NOT IN THE REPOS (fix the name in all.sh): ${APT_UNAVAILABLE[*]}"
 fi
 
 # Reported separately from APT_FAILED because it is a MILDER fault with the same
