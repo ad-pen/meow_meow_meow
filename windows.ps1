@@ -127,8 +127,24 @@ function Get-Pinned {
     if (-not $pin) { Write-Err "Get-Pinned: no manifest entry for '$Name'"; return $false }
 
     if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) {
-        Write-Ok "$(Split-Path $Destination -Leaf) already present (skip)"
-        return $true
+        # VERIFY ON SKIP - do not assume a non-empty file is a good one. An
+        # interrupted download, a truncated file, or a 200 with the wrong body all
+        # leave a non-empty file behind; the old skip returned success for any of
+        # them, so a bad file was reported "already present" on every future run and
+        # the pin was never checked - in the one function whose job is to verify.
+        # Re-hash it: match -> trust the skip; mismatch -> delete and re-download.
+        $leaf = Split-Path $Destination -Leaf
+        if ($pin.Sha256 -eq 'TBD') {
+            Write-Warn "$leaf already present, UNVERIFIED (pin is TBD) - keeping it"
+            return $true
+        }
+        $skipHash = Get-FileHash -Path $Destination -Algorithm SHA256 -ErrorAction SilentlyContinue
+        if ($skipHash -and $skipHash.Hash.ToLower() -eq $pin.Sha256.ToLower()) {
+            Write-Ok "$leaf already present and matches the pinned sha256 (skip)"
+            return $true
+        }
+        Write-Warn "$leaf is present but does NOT match the pin - deleting and re-downloading"
+        Remove-Item $Destination -Force -ErrorAction SilentlyContinue
     }
 
     # TWO ATTEMPTS, and the partial file is DELETED between them. Both halves
@@ -273,28 +289,37 @@ if ($SkipDefender) {
         Write-Warn "Could not disable the firewall: $($_.Exception.Message)"
     }
 
-    # DEFENDER EXCLUSION FOR THE DOWNLOAD PATH. When Tamper Protection is on, the
+    # DEFENDER EXCLUSIONS FOR THE DOWNLOAD PATHS. When Tamper Protection is on, the
     # Set-MpPreference above returns success but leaves real-time monitoring ENABLED
-    # (proven by the Get-MpComputerStatus read-back), so Snaffler.exe is quarantined
-    # the instant Invoke-WebRequest writes it and Get-FileHash then reads back
-    # nothing. An exclusion PATH is not one of the settings Tamper Protection locks,
-    # so it still takes even when RTM cannot be turned off - and it is what keeps the
-    # download alive on a tamper-protected box. The path is the Desktop, which is
-    # exactly where Get-Pinned writes Snaffler.exe further down.
-    $dlDir = [Environment]::GetFolderPath('Desktop')
-    try {
-        Add-MpPreference -ExclusionPath $dlDir -ErrorAction Stop
-        Write-Ok "Defender exclusion added for $dlDir (holds even under Tamper Protection)"
-    } catch {
-        Write-Warn "Could not add a Defender exclusion for ${dlDir}: $($_.Exception.Message)"
-        Write-Warn "  If RTM is still on, Snaffler.exe will be quarantined on download."
+    # (proven by the Get-MpComputerStatus read-back), so a tool is quarantined the
+    # instant Invoke-WebRequest writes it and Get-FileHash then reads back nothing.
+    # An exclusion PATH is not one of the settings Tamper Protection locks, so it
+    # still takes even when RTM cannot be turned off - and it is what keeps the
+    # download alive on a tamper-protected box (the normal state, since TP cannot be
+    # disabled from PowerShell). TWO paths are excluded, not just the Desktop:
+    #   * Desktop   - where Get-Pinned writes Snaffler.exe here.
+    #   * $env:TEMP - where windows-mobile.ps1 writes the 155 MB cmdline-tools zip,
+    #     dex2jar, and unpacks ~3.9 GB of system images. That script owns NO Defender
+    #     control of its own and runs AFTER this one, so this is where its downloads
+    #     get protected. Exclusions are machine-wide and persist, so setting it here
+    #     covers the mobile run later.
+    $dlDirs = @([Environment]::GetFolderPath('Desktop'), $env:TEMP) |
+              Where-Object { $_ } | Select-Object -Unique
+    foreach ($d in $dlDirs) {
+        try {
+            Add-MpPreference -ExclusionPath $d -ErrorAction Stop
+            Write-Ok "Defender exclusion added for $d (holds even under Tamper Protection)"
+        } catch {
+            Write-Warn "Could not add a Defender exclusion for ${d}: $($_.Exception.Message)"
+            Write-Warn "  If RTM is still on, downloads to this path will be quarantined."
+        }
     }
 
     Write-Warn "To restore:  Set-MpPreference -DisableRealtimeMonitoring `$false"
     Write-Warn "             Set-MpPreference -SubmitSamplesConsent AlwaysPrompt -MAPSReporting Advanced"
     Write-Warn "             Set-MpPreference -DisableBlockAtFirstSeen `$false"
     Write-Warn "             Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True"
-    Write-Warn "             Remove-MpPreference -ExclusionPath '$dlDir'"
+    foreach ($d in $dlDirs) { Write-Warn "             Remove-MpPreference -ExclusionPath '$d'" }
     Write-Warn "  Pre-change values are in $stateFile - that file is the record for the"
     Write-Warn "  Artifact & Configuration Changes sheet."
 }

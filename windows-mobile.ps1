@@ -154,10 +154,11 @@ $Dex2JarUrl = 'https://github.com/pxb1988/dex2jar/releases/download/v2.4/dex-too
 $Dex2JarSha = 'ee7c45eb3c1d2474a6145d8d447e651a736a22d9664b6d3d3be5a5a817dda23a'
 
 function Get-Verified {
-    <#  Download an artifact and verify it against a known sha256. Two attempts, and
-        the partial is DELETED between them - the "already present" check skips on
-        any non-empty file, so a half-written zip left behind would be reported
-        present on every future run and never completed. #>
+    <#  Download an artifact and verify it against a known sha256. Two guards against
+        a bad partial: the download runs twice with the partial DELETED between
+        attempts, and the "already present" fast-path re-hashes the existing file
+        instead of trusting its size - so a half-written or wrong-body zip is caught
+        and re-fetched rather than reported present forever and expanded truncated. #>
     param(
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string]$Url,
@@ -165,8 +166,20 @@ function Get-Verified {
         [Parameter(Mandatory)][string]$Destination
     )
     if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) {
-        Write-Ok "$Name already present (skip)"
-        return $true
+        # VERIFY ON SKIP - a non-empty file is not proof of a good download. Interrupt
+        # a 6.4 GB build once (power loss, host sleep, Ctrl-C) and the partial zip is
+        # left behind; the old skip returned it as success and it was then expanded
+        # TRUNCATED. This script owns no Defender control, so its TEMP downloads are
+        # the most exposed in the whole build - all the more reason to re-hash rather
+        # than trust the file's mere existence. Match -> skip; mismatch -> delete and
+        # re-download through the loop below.
+        $skipHash = Get-FileHash -Path $Destination -Algorithm SHA256 -ErrorAction SilentlyContinue
+        if ($skipHash -and $skipHash.Hash.ToLower() -eq $Sha256.ToLower()) {
+            Write-Ok "$Name already present and matches the pinned sha256 (skip)"
+            return $true
+        }
+        Write-Warn "$Name is present but does NOT match the pin - deleting and re-downloading"
+        Remove-Item $Destination -Force -ErrorAction SilentlyContinue
     }
     $ProgressPreference = 'SilentlyContinue'   # 10-50x faster on PowerShell 5.1
     $ok = $false
@@ -449,12 +462,23 @@ if (-not (Test-Path $sdkmanager)) {
     foreach ($pkg in $SdkPkgs) {
         Write-Status "sdkmanager: $pkg"
         # Format-SdkArg double-quotes the ';'-laden package id so cmd.exe does not
-        # split it (see the helper's note at the top). An exit code of 0 is NOT
-        # trusted on its own here: a shredded argument also exits 0 having done
-        # nothing, so the real proof is the presence check in the VERIFICATION pass.
+        # split it (see the helper's note at the top).
         & $sdkmanager --sdk_root="$SdkRoot" --install (Format-SdkArg $pkg) 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Ok "$pkg installed" }
-        else { Write-Warn "$pkg FAILED (sdkmanager exit $LASTEXITCODE)"; $sdkFailed += $pkg }
+        # DO NOT TRUST exit 0 ALONE. sdkmanager exits 0 even when it did nothing (a
+        # mis-parsed argument was the whole reason the images used to vanish), so
+        # CONFIRM the package actually landed. An SDK package installs under the SDK
+        # root at its id with ';' turned into path separators - e.g.
+        # system-images;android-33;google_apis;x86_64 -> <root>\system-images\
+        # android-33\google_apis\x86_64 - the same paths the VERIFICATION pass tests.
+        # Checking it here is what keeps $sdkFailed honest, which the AVD step below
+        # relies on to refuse to build against a missing image.
+        $pkgPath = Join-Path $SdkRoot ($pkg -replace ';', '\')
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $pkgPath)) {
+            Write-Ok "$pkg installed"
+        } else {
+            Write-Warn "$pkg FAILED (sdkmanager exit $LASTEXITCODE; present on disk: $([bool](Test-Path $pkgPath)))"
+            $sdkFailed += $pkg
+        }
     }
     if ($sdkFailed.Count -gt 0) {
         Write-Warn "SDK packages that failed: $($sdkFailed -join ', ')"
@@ -502,17 +526,40 @@ if (-not (Test-Path $sdkmanager)) {
     $env:JAVA_HOME = $savedJavaHome   # leave the process env as we found it
 
     # --- can an emulator actually run here? ------------------------------
-    # Worth answering now rather than on engagement morning. The emulator
-    # needs a hypervisor; if this box is itself a VM without nested
-    # virtualisation it will install perfectly and then refuse to boot.
-    $hv = $false
-    try { $hv = [bool](Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).HypervisorPresent } catch { }
-    if (-not $hv) {
-        Write-Warn "No hypervisor detected - the emulators may not boot on this box."
-        Write-Warn "  Enable Windows Hypervisor Platform, or run the emulators on real hardware."
-        Write-Warn "  jadx/adb/frida do not need it; only the emulators do."
+    # Worth answering now rather than on engagement morning. The emulator needs a
+    # hypervisor; if this box is itself a VM without nested virtualisation it will
+    # install perfectly and then refuse to boot.
+    #
+    # Win32_ComputerSystem.HypervisorPresent was the WRONG test and is gone. It is
+    # TRUE whenever Windows runs UNDER a hypervisor - i.e. on every VM, which is
+    # exactly the VDI case this script's own header describes and exactly the box
+    # where nested virt may be absent and the emulator cannot boot. So it printed
+    # "hardware acceleration available" on the boxes most likely to lack it. The
+    # emulator ships its own verdict, `-accel-check`, which actually probes whether a
+    # usable hypervisor (WHPX/AEHD) is available to IT - ask the tool, do not guess.
+    $emulatorExe = Join-Path $SdkRoot 'emulator\emulator.exe'
+    if (-not (Test-Path $emulatorExe)) {
+        Write-Warn "emulator.exe not present - cannot check acceleration (SDK install may have failed)."
     } else {
-        Write-Ok "Hypervisor present - hardware acceleration should be available"
+        # -accel-check prints 'accel: 0 ...' and exits 0 when acceleration IS usable;
+        # a non-zero code with 'accel: 1' otherwise. Read the exit code INSIDE the
+        # try, right after the call: if the exe throws, $LASTEXITCODE keeps a stale
+        # value (often 0 from an earlier command) and would falsely report success -
+        # the same trap the avdmanager check above calls out. Trust code AND text.
+        $accel = ''; $accelOk = $false
+        try {
+            $accel = (& $emulatorExe -accel-check 2>&1 | Out-String)
+            $accelOk = ($LASTEXITCODE -eq 0 -or $accel -match 'accel:\s*0')
+        } catch { $accel = "$_"; $accelOk = $false }
+        if ($accelOk) {
+            Write-Ok "Emulator acceleration is available (emulator -accel-check)"
+        } else {
+            Write-Warn "Emulator acceleration is NOT available on this box - the emulators may not boot:"
+            foreach ($ln in ($accel.Trim() -split "`r?`n")) { if ($ln) { Write-Warn "    $ln" } }
+            Write-Warn "  On a VM this usually means nested virtualisation is off. Enable it (or"
+            Write-Warn "  Windows Hypervisor Platform), or run the emulators on real hardware."
+            Write-Warn "  jadx/adb/frida do not need it; only the emulators do."
+        }
     }
 
     # --- where Ghidra actually went --------------------------------------
