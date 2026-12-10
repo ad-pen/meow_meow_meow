@@ -762,7 +762,27 @@ fi
 # trade than every operator paying ~7 minutes and 1.7 GB for Oracle, Alibaba, GCP
 # and DigitalOcean support we will not use.
 print_status "Installing AWS/Cloud Python packages..."
-pip_ensure pacu pacu
+# pacu goes through pipx, NOT pip_ensure. Two reasons, one root cause: pacu pulls
+# chalice, which declares pip ITSELF as a dependency. Installed into system
+# site-packages with --break-system-packages, pacu's dep tree (old sqlalchemy-utils
+# pins) cannot resolve against Kali's packages and the pip==<installed> constraint
+# pip_ensure applies - so the resolver backtracks through every pacu release to
+# 0.1.2 and dies with ResolutionImpossible. pipx builds pacu its OWN venv: the deps
+# resolve in isolation, nothing it pulls can shadow the distro pip, and this is
+# upstream's recommended install. ~/.local/bin must be on PATH (pipx ensurepath).
+if command -v pacu &>/dev/null || pipx list 2>/dev/null | grep -qi 'package pacu'; then
+    print_success "pacu already installed (pipx)"
+else
+    print_status "Installing pacu via pipx (isolated venv)..."
+    pipx install pacu
+    pipx ensurepath >/dev/null 2>&1
+    if command -v pacu &>/dev/null || pipx list 2>/dev/null | grep -qi 'package pacu'; then
+        print_success "pacu installed (pipx)"
+    else
+        print_warning "pacu FAILED to install via pipx - AWS exploitation framework will be ABSENT"
+        print_warning "  Retry: pipx install pacu   (needs egress; ~/.local/bin must be on PATH)"
+    fi
+fi
 pip_ensure principalmapper principalmapper   # IAM privesc PATHS - pacu does not graph these
 pip_ensure minikerberos minikerberos
 pip_ensure pypykatz pypykatz
@@ -1844,6 +1864,11 @@ check_file    "/usr/share/seclists" "SecLists"
 
 print_status "Checking cloud tooling..."
 check_tool "aws"        "aws --version"         "aws-cli"
+# pacu lives in a pipx venv, so check_pymod (`python3 -c import pacu`) cannot see
+# it - verify the CLI landed on PATH instead. check_tool hard-FAILs when the tool
+# is absent, so a box with no AWS exploitation framework can no longer report
+# "0 failed" - the exact silent-absence gap that hid pacu's ResolutionImpossible.
+check_tool "pacu"       "command -v pacu"       "pacu"
 # principalmapper had NO check, so when its install failed (it is the line right
 # after pacu, the install that used to break pip) the summary never said a word.
 # Verify the module imports - pmapper is the IAM-privesc-path tool pacu cannot
