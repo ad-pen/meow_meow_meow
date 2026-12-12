@@ -7,3 +7,6 @@ jVision/data/*.pre-reset*
 
 # pins.sh --write keeps a timestamped backup of lib.sh; local only
 lib.sh.pins-bak-*
+
+# jVision local DB backups (old engagement data)
+jVision/data/*.bak*

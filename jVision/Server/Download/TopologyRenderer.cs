@@ -174,6 +174,8 @@ namespace jVision.Server.Download
 
         private static bool IsCloud(Box b)
         {
+            if (string.Equals(NormalizeCategoryKey(b.Category), "Cloud", StringComparison.OrdinalIgnoreCase))
+                return true;
             var hn = (b.Hostname ?? "").ToLowerInvariant();
             var dm = (b.Domain ?? "").ToLowerInvariant();
             return _cloudKeywords.Any(k => hn.Contains(k) || dm.Contains(k));
@@ -311,10 +313,14 @@ namespace jVision.Server.Download
 
         // ==================== SVG entry point ====================
 
-        public static byte[] RenderSvg(List<Box> boxes) => RenderSvg(boxes, null);
+        public static byte[] RenderSvg(List<Box> boxes) => RenderSvg(boxes, null, null);
 
         public static byte[] RenderSvg(List<Box> boxes, List<jVision.Shared.Models.PivotEdge> pivotEdges)
+            => RenderSvg(boxes, pivotEdges, null);
+
+        public static byte[] RenderSvg(List<Box> boxes, List<jVision.Shared.Models.PivotEdge> pivotEdges, string teamName)
         {
+            var team = string.IsNullOrWhiteSpace(teamName) ? "Finals-2" : teamName.Trim();
             var grouped = GroupByCategory(boxes);
             var layout = Compute(grouped);
 
@@ -336,7 +342,7 @@ namespace jVision.Server.Download
             sb.Append($"<rect width=\"{layout.CanvasW}\" height=\"{layout.CanvasH}\" fill=\"#ffffff\"/>\n");
 
             // Attacker Network
-            sb.Append(AttackerBlock(layout.AttackerX, AttackerTopY));
+            sb.Append(AttackerBlock(layout.AttackerX, AttackerTopY, team));
 
             // Arrow attacker -> router (arrowhead at router end, centred)
             sb.Append(DownArrow(layout.CanvasW / 2, AttackerTopY + AttackerH + 10, RouterTopY - 8));
@@ -420,13 +426,13 @@ namespace jVision.Server.Download
         }
 
         // Attacker Network block: dashed container, hooded-figure monitor, sub-label.
-        private static string AttackerBlock(int x, int y)
+        private static string AttackerBlock(int x, int y, string teamName)
         {
             int w = AttackerW, h = AttackerH;
             var sb = new StringBuilder();
             sb.Append($"<g>");
             sb.Append($"<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" fill=\"none\" stroke=\"#333\" stroke-width=\"1.4\" stroke-dasharray=\"4,3\"/>");
-            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + 22}\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"700\" fill=\"#111\">Finals-2</text>");
+            sb.Append($"<text x=\"{x + w / 2}\" y=\"{y + 22}\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"700\" fill=\"#111\">{XmlEscape(teamName)}</text>");
 
             // Hooded-figure monitor icon centered horizontally, near top of the box.
             int ix = x + (w - 100) / 2;
@@ -775,7 +781,13 @@ namespace jVision.Server.Download
             else
                 sb.Append(LinuxMonitor(ix, top));
             int labelY = top + IconH + 22;
-            sb.Append($"<text x=\"{cx}\" y=\"{labelY}\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"700\" fill=\"#111\">{XmlEscape(b.Ip ?? "")}</text>");
+            // Mobile hosts often have no routable IP (e.g. APK-only targets),
+            // so prefer the hostname for them; any host without an IP also
+            // falls back to its hostname.
+            var primary = (IsMobile(b) || string.IsNullOrWhiteSpace(b.Ip)) && !string.IsNullOrWhiteSpace(b.Hostname)
+                ? b.Hostname
+                : (b.Ip ?? "");
+            sb.Append($"<text x=\"{cx}\" y=\"{labelY}\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"700\" fill=\"#111\">{XmlEscape(primary)}</text>");
 
             // Full FQDN directly under the IP — plain black text, no
             // outline. Cell width is sized so labels like
@@ -936,8 +948,11 @@ namespace jVision.Server.Download
             return DrawioLinuxIconDataUrl();
         }
 
-        public static byte[] RenderDrawio(List<Box> boxes)
+        public static byte[] RenderDrawio(List<Box> boxes) => RenderDrawio(boxes, null);
+
+        public static byte[] RenderDrawio(List<Box> boxes, string teamName)
         {
+            var team = string.IsNullOrWhiteSpace(teamName) ? "Finals-2" : teamName.Trim();
             var grouped = GroupByCategory(boxes);
             var layout = Compute(grouped);
 
@@ -969,7 +984,7 @@ namespace jVision.Server.Download
 
                 // Attacker box (dashed swimlane) + hooded-figure monitor icon
                 // child so the drawio file carries the same artwork as the PNG.
-                DrawioVertex(w, "attacker", "1", "Finals-2",
+                DrawioVertex(w, "attacker", "1", team,
                     "swimlane;html=1;fontStyle=1;startSize=28;fillColor=none;strokeColor=#333333;strokeWidth=1.4;dashed=1;dashPattern=4 3;fontColor=#111111;fontSize=16;",
                     layout.AttackerX, AttackerTopY, AttackerW, AttackerH);
                 // Icon is drawn with coordinates relative to its parent cell
@@ -1021,7 +1036,8 @@ namespace jVision.Server.Download
                         string hostname = string.IsNullOrEmpty(host.Hostname) ? "" : host.Hostname;
                         string second = !string.IsNullOrEmpty(hostname) ? hostname
                                        : (!string.IsNullOrEmpty(host.Domain) ? host.Domain : "");
-                        string label = (host.Ip ?? "") + (string.IsNullOrEmpty(second) ? "" : "<br>" + second);
+                        string label = string.IsNullOrEmpty(host.Ip) ? second
+                                       : host.Ip + (string.IsNullOrEmpty(second) ? "" : "<br>" + second);
                         string style = "shape=image;html=1;image=" + DrawioHostIconUrl(host) +
                                        ";imageAspect=0;labelPosition=center;verticalLabelPosition=bottom;align=center;verticalAlign=top;fontSize=13;fontStyle=1;fontColor=#111111;";
                         DrawioVertex(w, $"h_{i}_{hIdx}", subId, label, style, hx, hy, IconW, IconH);

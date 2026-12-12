@@ -32,15 +32,20 @@ namespace jVision.Server.Controllers
             {
                 case "diagram":
                     //return StatusCode(400);
-                    return CreateDiagram(Boxes.OrderBy(i=>Version.Parse(i.Ip)).ToList());
+                    return CreateDiagram(Boxes.OrderBy(i=>IpSortKey(i.Ip)).ToList());
                 case "topology":
-                    return CreateTopology(Boxes.OrderBy(i=>Version.Parse(i.Ip)).ToList());
+                    return CreateTopology(Boxes.OrderBy(i=>IpSortKey(i.Ip)).ToList());
                 default:
                     return StatusCode(500);
             }
             return StatusCode(500);
 
         }
+
+        // Boxes without an IP (or with an unparsable one) sort last instead of
+        // throwing from Version.Parse.
+        private static Version IpSortKey(string ip) =>
+            Version.TryParse(ip ?? "", out var v) ? v : new Version(255, 255, 255, 255);
 
         // SVG rendered directly on the server -- opens in any browser and is
         // editable in Inkscape. Always plain (no pivot arrows) so it stays
@@ -51,8 +56,19 @@ namespace jVision.Server.Controllers
         public IActionResult DownloadTopologySvg()
         {
             var boxes = _context.Boxes.Include(i => i.Services).ToList();
-            var bytes = TopologyRenderer.RenderSvg(boxes, null);
+            var bytes = TopologyRenderer.RenderSvg(boxes, null, GetTeamName());
             return File(bytes, "image/svg+xml", "topology.svg");
+        }
+
+        // The team name shown on the attacker block of the topology diagram.
+        // Stored as the "TeamName" row in the Setting table; falls back to the
+        // hardcoded "Finals-2" default inside the renderer when unset.
+        private string GetTeamName()
+        {
+            return _context.Setting
+                .Where(s => s.Key == "TeamName")
+                .Select(s => s.Value)
+                .FirstOrDefault();
         }
 
         // Attack-narrative map: numbered kill-chain tree with the attacker at
@@ -74,7 +90,7 @@ namespace jVision.Server.Controllers
         public IActionResult DownloadTopologyDrawio()
         {
             var boxes = _context.Boxes.Include(i => i.Services).ToList();
-            var bytes = TopologyRenderer.RenderDrawio(boxes);
+            var bytes = TopologyRenderer.RenderDrawio(boxes, GetTeamName());
             return File(bytes, "application/xml", "topology.drawio");
         }
 
@@ -218,9 +234,10 @@ namespace jVision.Server.Controllers
                 // Plain SVG (no arrows) so this doubles as "clean report figure".
                 var allBoxesWithServices = await _context.Boxes.Include(b => b.Services).ToListAsync();
                 var edges = _context.PivotEdge.OrderBy(e => e.CreatedAt).ToList();
-                var topoSvg = TopologyRenderer.RenderSvg(allBoxesWithServices, null);
+                var teamName = GetTeamName();
+                var topoSvg = TopologyRenderer.RenderSvg(allBoxesWithServices, null, teamName);
                 WriteBytesEntry(zip, "topology.svg", topoSvg);
-                var drawio = TopologyRenderer.RenderDrawio(allBoxesWithServices);
+                var drawio = TopologyRenderer.RenderDrawio(allBoxesWithServices, teamName);
                 WriteBytesEntry(zip, "topology.drawio", drawio);
                 var pathSvg = AttackPathRenderer.RenderSvg(allBoxesWithServices, edges);
                 WriteBytesEntry(zip, "attack-path.svg", pathSvg);
@@ -328,7 +345,7 @@ namespace jVision.Server.Controllers
                     var os = string.IsNullOrEmpty(box.Os) ? "default" : box.Os;
                     var comp_record = new List<Topology>
                     {
-                        new Topology{id=$"subnet{box.Ip}", name=$"{box.Hostname}<br>{box.Ip}",refs="",cat=os,width="82",height="72",parent="",identity=$"subnet{box.Ip}"}
+                        new Topology{id=NodeId(box), name=$"{box.Hostname}<br>{box.Ip}",refs="",cat=os,width="82",height="72",parent="",identity=NodeId(box)}
                     };
                     myExport.AddRows(comp_record);
                 }
@@ -336,6 +353,10 @@ namespace jVision.Server.Controllers
             
             return File(myExport.ExportToBytes(), "text/csv", "topology.csv");
         }
+
+        // IP-less boxes would all collide on "subnet"; fall back to the box id.
+        private static string NodeId(Box box) =>
+            string.IsNullOrEmpty(box.Ip) ? $"box{box.BoxId}" : $"subnet{box.Ip}";
 
         private FileResult CreateDiagram(List<Box> bl)
         {

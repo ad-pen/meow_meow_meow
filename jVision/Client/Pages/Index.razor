@@ -13,6 +13,22 @@
 
 <h1>Box Count: @bCount</h1>
 
+@* Team name shown on the attacker block of the topology diagram. Persisted
+   via /settings/TeamName; blank = render the hardcoded "Finals-2" default. *@
+<div style="display:flex; align-items:center; gap:8px; margin:6px 0 12px 0;">
+    <label for="teamName" style="margin:0; font-weight:600;">Team name on topology:</label>
+    <input id="teamName" class="form-control" style="max-width:220px;"
+           value="@_teamName" @oninput="e => _teamName = e.Value?.ToString()"
+           @onkeydown="OnTeamNameKey" placeholder="Finals-2" />
+    <button class="btn btn-sm btn-primary" @onclick="SaveTeamName" disabled="@_teamNameSaving">
+        @(_teamNameSaving ? "Saving..." : "Save")
+    </button>
+    @if (_teamNameMsg != null)
+    {
+        <small class="text-muted">@_teamNameMsg</small>
+    }
+</div>
+
 @* Team-alias legend: the exported zip/xlsx anonymize operator names to
    memberN. This chart tells everyone on the team who is who so no one has
    to guess when reading the deliverable. *@
@@ -97,6 +113,9 @@ else
     </div>
     <div class="col mb-3">
         <div class="row pl-2">
+            <div class="p-1">
+                <button class="btn btn-success" @onclick="OpenCreateDialog">+ Create Box</button>
+            </div>
             <div class="p-1">
                 <button class="btn btn-success" @onclick="ResetFilters">Reset Filters</button>
             </div>
@@ -578,6 +597,12 @@ else
     public class AliasEntry { public string Alias { get; set; } public string Name { get; set; } }
     private List<AliasEntry> _aliasMap;
 
+    // Team name override for the topology attacker block.
+    public class SettingDto { public string Key { get; set; } public string Value { get; set; } }
+    private string _teamName;
+    private bool _teamNameSaving;
+    private string _teamNameMsg;
+
     protected override async Task OnInitializedAsync()
     {
         try
@@ -599,7 +624,8 @@ else
         {
             boxes = await Http.GetFromJsonAsync<IList<BoxDTO>>(requestUri);
             //fix the ordering here
-            boxes = boxes.Where(o => o.Ip != null).OrderBy(i => Version.Parse(i.Ip)).ToList();
+            // IP-less boxes are kept and sorted last (Version.Parse used to throw).
+            boxes = boxes.OrderBy(i => IpSortKey(i.Ip)).ToList();
             users = await Http.GetFromJsonAsync<List<string>>(userUri);
             filteredBoxes = new List<BoxDTO>(boxes);
 
@@ -612,6 +638,7 @@ else
         };
 
         _ = LoadAliasMap();
+        _ = LoadTeamName();
         hubConnection.On<BoxDTO>("BoxUpdated", t =>
         {
             BoxDTO updatedBox = boxes.Where(s => s.BoxId == t.BoxId).FirstOrDefault();
@@ -621,8 +648,7 @@ else
         hubConnection.On("BoxAdded", async () =>
         {
             boxes = await Http.GetFromJsonAsync<IList<BoxDTO>>(requestUri);
-        //fix the ordering here
-        boxes = boxes.OrderBy(o => o.Ip).ToList();
+        boxes = boxes.OrderBy(i => IpSortKey(i.Ip)).ToList();
             Search();
         });
         hubConnection.On<string>("UserAdded", async t =>
@@ -635,6 +661,7 @@ else
             foreach (var tox in t.ToList())
             {
                 BoxDTO b = boxes.Where(x => x.Ip == tox.Ip).FirstOrDefault();
+                if (b == null) continue;
                 b.Hostname = tox.Hostname;
                 b.State = tox.State;
             //b.Os = tox.Os;
@@ -680,8 +707,32 @@ else
 
     private async Task OpenDialog(BoxDTO b, List<string> u)
     {
+        _modalTitle = "Edit Box";
         await _dialog.Open(b, u);
     }
+
+    // "+ Create Box": same dialog as Edit, on a blank box. BoxId 0 tells HVS
+    // to POST a new box instead of PUTting an existing one. IP is optional.
+    private async Task OpenCreateDialog()
+    {
+        _modalTitle = "Create Box";
+        var fresh = new BoxDTO
+        {
+            BoxId = 0,
+            Ip = "",
+            Hostname = "",
+            Subnet = "",
+            Os = "",
+            UserName = "",
+            Standing = "",
+            Comments = "",
+            Services = new List<ServiceDTO>()
+        };
+        await _dialog.Open(fresh, users);
+    }
+
+    private static Version IpSortKey(string ip) =>
+        Version.TryParse(ip ?? "", out var v) ? v : new Version(255, 255, 255, 255);
 
     // Per-host delete. Confirm against the browser so a mis-click can't wipe a
     // host silently -- the hub broadcast then removes the row for every client.
@@ -777,7 +828,33 @@ else
 
     private async Task HVS(BoxDTO bb)
     {
-        var response = await Http.PutAsJsonAsync(requestUri, bb);
+        if (bb.BoxId == 0)
+        {
+            bb.Ip = (bb.Ip ?? "").Trim();
+            if (string.IsNullOrEmpty(bb.Ip) && string.IsNullOrWhiteSpace(bb.Hostname))
+            {
+                await _JSRuntime.InvokeVoidAsync("alert", "Give the box an IP or a hostname.");
+                return;
+            }
+            // POST /box merges on IP, which would overwrite that box's services.
+            var dup = bb.Ip.Length > 0 ? boxes.FirstOrDefault(x => x.Ip == bb.Ip) : null;
+            if (dup != null)
+            {
+                await _JSRuntime.InvokeVoidAsync("alert", $"A box with IP {bb.Ip} already exists ({dup.Hostname}). Edit that one instead.");
+                return;
+            }
+            var created = await Http.PostAsJsonAsync(requestUri, new List<BoxDTO> { bb });
+            if (!created.IsSuccessStatusCode)
+            {
+                await _JSRuntime.InvokeVoidAsync("alert", $"Create failed: {(int)created.StatusCode}");
+                return;
+            }
+            // The BoxAdded hub event refreshes the list for every client.
+        }
+        else
+        {
+            var response = await Http.PutAsJsonAsync(requestUri, bb);
+        }
         await _dialog.Close();
     }
 
@@ -794,6 +871,44 @@ else
             _aliasMap = new List<AliasEntry>();
             StateHasChanged();
         }
+    }
+
+    private async Task LoadTeamName()
+    {
+        try
+        {
+            var s = await Http.GetFromJsonAsync<SettingDto>("settings/TeamName");
+            _teamName = s?.Value ?? "";
+            StateHasChanged();
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine("team name load failed: " + e);
+        }
+    }
+
+    private async Task OnTeamNameKey(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter") await SaveTeamName();
+    }
+
+    private async Task SaveTeamName()
+    {
+        if (_teamNameSaving) return;
+        _teamNameSaving = true;
+        _teamNameMsg = null;
+        try
+        {
+            var resp = await Http.PutAsJsonAsync("settings/TeamName", new { Value = _teamName ?? "" });
+            _teamNameMsg = resp.IsSuccessStatusCode ? "saved" : "save failed";
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("team name save failed: " + ex);
+            _teamNameMsg = "save failed";
+        }
+        _teamNameSaving = false;
+        StateHasChanged();
     }
 
     private async Task DownloadTopologyPng(bool pivots)
@@ -871,7 +986,7 @@ else
                 switch (_searchCategory)
                 {
                     case SearchCategory.Ip:
-                        filteredBoxes = filteredBoxes.Where(o => o.Ip.Contains(_searchText)).ToList();
+                        filteredBoxes = filteredBoxes.Where(o => (o.Ip ?? "").Contains(_searchText)).ToList();
                         break;
                     case SearchCategory.Port:
                         filteredBoxes = filteredBoxes.Where(o => o.Services.Any(i => i.Port.ToString().Contains(_searchText))).ToList();
@@ -895,7 +1010,7 @@ else
                 switch (_searchCategory)
                 {
                     case SearchCategory.Ip:
-                        filteredBoxes = filteredBoxes.Where(o => o.Ip.Equals(_searchText)).ToList();
+                        filteredBoxes = filteredBoxes.Where(o => (o.Ip ?? "").Equals(_searchText)).ToList();
                         break;
                     case SearchCategory.Port:
                         filteredBoxes = filteredBoxes.Where(o => o.Services.Any(i => i.Port.ToString().Equals(_searchText))).ToList();

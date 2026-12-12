@@ -509,6 +509,27 @@ namespace jVision.Server.Migrations
                     b.ToTable("UploadedScanHost");
                 });
 
+            modelBuilder.Entity("jVision.Shared.Models.Setting", b =>
+                {
+                    b.Property<int>("SettingId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Key")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Value")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("SettingId");
+
+                    b.HasIndex("Key")
+                        .IsUnique();
+
+                    b.ToTable("Setting");
+                });
+
             modelBuilder.Entity("jVision.Shared.Models.CreatedAccount", b =>
                 {
                     b.Property<int>("CreatedAccountId")

@@ -52,10 +52,5 @@ namespace jVision.Client.Services
             await api.Login(loginParameters);
             NotifyAuthenticationStateChanged(GetAuthenticationStateAsync());
         }
-        public async Task Register(RegisterRequest registerParameters)
-        {
-            await api.Register(registerParameters);
-            NotifyAuthenticationStateChanged(GetAuthenticationStateAsync());
-        }
     }
 }

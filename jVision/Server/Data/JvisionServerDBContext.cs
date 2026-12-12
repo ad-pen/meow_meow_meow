@@ -38,9 +38,17 @@ namespace jVision.Server.Data
 
         public DbSet<CredUsage> CredUsage { get; set; }
 
+        public DbSet<Setting> Setting { get; set; }
+
         protected override void OnModelCreating(ModelBuilder builder)
         {
             base.OnModelCreating(builder);
+
+            // Setting is keyed by a human-readable string (e.g. "TeamName");
+            // the unique index enforces one row per key so upserts are safe.
+            builder.Entity<Setting>()
+                .HasIndex(s => s.Key)
+                .IsUnique();
 
             // One row per operator+address pair; the recorder relies on this to
             // upsert rather than pile up a row per request.

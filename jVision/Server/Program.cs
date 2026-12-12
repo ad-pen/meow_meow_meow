@@ -19,6 +19,9 @@ namespace jVision.Server
             {
                 var db = scope.ServiceProvider.GetRequiredService<JvisionServerDBContext>();
                 db.Database.Migrate();
+
+                // Fixed team logins (registration is disabled).
+                SeedUsers.EnsureAsync(scope.ServiceProvider).GetAwaiter().GetResult();
             }
 
             host.Run();

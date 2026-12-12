@@ -35,6 +35,7 @@ namespace jVision.Server.Hubs
         Task CreatedAccountsChanged();
         Task PivotEdgesChanged();
         Task CredUsagesChanged();
+        Task SettingsChanged();
 
         // (boxId, list of user names currently viewing that box).
         Task BoxPresenceChanged(int boxId, List<string> users);

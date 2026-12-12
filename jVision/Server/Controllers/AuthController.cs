@@ -36,21 +36,8 @@ namespace jVision.Server.Controllers
             return Ok();
         }
 
-        [HttpPost]
-        public async Task<IActionResult> Register(RegisterRequest parameters)
-        {
-            var user = new ApplicationUser();
-            user.UserName = parameters.UserName;
-            var result = await _userManager.CreateAsync(user, parameters.Password);
-            if (!result.Succeeded) return BadRequest(result.Errors.FirstOrDefault()?.Description);
-            await _hubContext.Clients.All.UserAdded("user");
-            return await Login(new LoginRequest
-            {
-                UserName = parameters.UserName,
-                Password = parameters.Password
-            });
-
-        }
+        // No Register endpoint: accounts are fixed and seeded at startup by
+        // Data/SeedUsers.cs. POST /auth/register now 404s.
 
         [Authorize]
         [HttpPost]

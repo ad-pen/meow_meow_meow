@@ -63,6 +63,11 @@ namespace jVision.Server.Controllers
             List<BoxDTO> upgraded = new List<BoxDTO>();
             foreach (var box in bto.ToList())
             {
+                // The Ip column is NOT NULL, so "no IP" is stored as "".
+                box.Ip = (box.Ip ?? "").Trim();
+                // A box without an IP is always a new box: matching on "" would
+                // merge every IP-less host into one row.
+                if (box.Ip.Length == 0) continue;
                 Box exists = _context.Boxes.Include(x=>x.Services).FirstOrDefault(bruh => bruh.Ip == box.Ip);
                 if(exists != null)
                 {
@@ -93,7 +98,10 @@ namespace jVision.Server.Controllers
             {
                 await _context.SaveChangesAsync();
                 await _hubContext.Clients.All.BoxUpgraded(upgraded);
-            } else if(bto.Any())
+            }
+            // Was `else if`: a scan with some known and some new hosts silently
+            // dropped the new ones.
+            if(bto.Any())
             {
                 await _context.Boxes.AddRangeAsync(bto.Select(b => new Box
                 {
@@ -130,7 +138,7 @@ namespace jVision.Server.Controllers
             {
                 return NotFound();
             }
-            box.Ip = boxdto.Ip;
+            box.Ip = (boxdto.Ip ?? "").Trim();
             box.User = _context.Users.Where(l => l.UserName.Equals(boxdto.UserName)).FirstOrDefault();
             box.Hostname = boxdto.Hostname;
             box.State = boxdto.State;

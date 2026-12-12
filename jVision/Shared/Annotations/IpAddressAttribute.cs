@@ -16,7 +16,8 @@ namespace jVision.Shared.Annotations
 
         protected override ValidationResult IsValid(object value, ValidationContext validationContext)
         {
-            if (IPAddress.TryParse((string)value, out iq))
+            // Blank = "no IP", which is allowed; only a non-blank value has to parse.
+            if (string.IsNullOrWhiteSpace(value as string) || IPAddress.TryParse((string)value, out iq))
             {
                 return ValidationResult.Success;
                 

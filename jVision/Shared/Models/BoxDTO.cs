@@ -13,7 +13,9 @@ namespace jVision.Shared.Models
         public int BoxId { get; set; }
         public string UserId { get; set; }
         public string UserName { get; set; }
-        [Required]
+        // Optional: a box can be created by hostname only (e.g. a web app or
+        // mobile target with no known IP yet). [IpAddress] still rejects junk
+        // when a value is entered.
         [IpAddress]
         public string Ip { get; set; }
         public string Hostname { get; set; }
