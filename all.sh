@@ -1334,6 +1334,30 @@ clone_pinned PKINITtools https://github.com/dirkjanm/PKINITtools "$USER_HOME/dro
 pip_ensure minikerberos minikerberos   # already installed above; pip_ensure skips it
 fin_msg 'PKINITtools'
 
+print_status "Installing KerbWolf (Kerberos roasting + TGT toolkit)..."
+# KerbWolf is ONE PyPI package (kerbwolf) that exposes five CLI commands:
+#   kw-roast     - Kerberoast (TGS-REP)       kw-timeroast - timeroast (MS-SNTP)
+#   kw-asrep     - AS-REP roast               kw-extract   - offline hashes from a pcap
+#   kw-tgt       - TGT / pass-the-key
+# Installed with pipx for the same reasons as pacu above: its own isolated venv
+# keeps its Impacket/ldap3 pins off the system and nothing it pulls can shadow the
+# distro pip. This is also the apt-friendly equivalent of the README's recommended
+# `uv tool install`. The system Kerberos headers it builds against (libkrb5-dev,
+# krb5-user) are already in the apt list above. ~/.local/bin must be on PATH.
+if command -v kw-roast &>/dev/null || pipx list 2>/dev/null | grep -qi 'package kerbwolf'; then
+    print_success "KerbWolf already installed (pipx)"
+else
+    pipx install kerbwolf
+    pipx ensurepath >/dev/null 2>&1
+    if command -v kw-roast &>/dev/null || pipx list 2>/dev/null | grep -qi 'package kerbwolf'; then
+        print_success "KerbWolf installed (pipx): kw-roast kw-asrep kw-tgt kw-timeroast kw-extract"
+    else
+        print_warning "KerbWolf FAILED to install via pipx - Kerberos roasting toolkit will be ABSENT"
+        print_warning "  Retry: pipx install kerbwolf   (needs egress; ~/.local/bin must be on PATH)"
+    fi
+fi
+fin_msg 'KerbWolf'
+
 print_status "Installing bloodyAD..."
 # ldap3 explicitly, not just as a transitive dep of the requirements.txt below:
 # the verification pass checks for it by name, and a check whose only installer is
@@ -1940,6 +1964,10 @@ check_tool "evil-winrm" "evil-winrm --version"  "v?[0-9]+\.[0-9]+"
 check_tool "responder"  "responder -h"       "responder|usage"
 check_tool "enum4linux" "enum4linux -h"      "enum4linux|usage"
 check_tool "kerbrute"   "kerbrute version"   "[0-9]+\.[0-9]"
+# KerbWolf lives in a pipx venv, so check_pymod cannot see it - verify one of its
+# five entry points is on PATH. check_tool hard-FAILs when absent, so a box without
+# the Kerberos roasting toolkit cannot read "0 failed" (same pattern as pacu).
+check_tool "kw-roast"   "command -v kw-roast" "kw-roast"
 check_tool "windapsearch" "windapsearch --help" "windapsearch|usage"
 check_tool "certipy-ad" "certipy-ad --version" "[0-9]"
 check_tool "netexec"    "netexec --version"  "[0-9]+\.[0-9]"
